@@ -117,8 +117,7 @@ class EpochPrinter(Callback):
         print(
             f"epoch={trainer.current_epoch + 1:03d} "
             f"train_loss={_f(metrics.get('train_loss')):.4f} "
-            f"train_focus_dice={_f(metrics.get('train_focus_dice')):.4f} "
-            f"train_macro_dice={_f(metrics.get('train_macro_dice')):.4f}",
+            f"train_focus_dice={_f(metrics.get('train_focus_dice')):.4f}",
             flush=True,
         )
 
@@ -132,7 +131,7 @@ class EpochPrinter(Callback):
             f"epoch={trainer.current_epoch + 1:03d} "
             f"val_loss={_f(metrics.get('val_loss')):.4f} "
             f"val_focus_dice={_f(metrics.get('val_focus_dice')):.4f} "
-            f"val_macro_dice={_f(metrics.get('val_macro_dice')):.4f} "
+            f"val_focus_dice_present={_f(metrics.get('val_focus_dice_present')):.4f} "
             + " ".join(f"val_dice_{name}={_f(metrics.get(f'val_dice_{name}')):.4f}" for name in CLASS_NAMES),
             flush=True,
         )

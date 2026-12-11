@@ -29,9 +29,13 @@ class StatsTests(unittest.TestCase):
         logits = one_hot_logits(target)
         tp, fp, fn, tn = batch_stats(logits, target)
         metrics = scores_from_stats(tp, fp, fn, tn)
-        for name in CLASS_NAMES:
+        for name in ("sea", "oil", "lookalike"):
             self.assertAlmostEqual(metrics["per_class"][name]["dice"], 1.0, places=5)
             self.assertAlmostEqual(metrics["per_class"][name]["iou"], 1.0, places=5)
+        # ship and land never occur, so they are not scored at all
+        self.assertEqual(metrics["per_class"]["ship"]["images_present"], 0)
+        self.assertEqual(metrics["per_class"]["ship"]["dice"], 0.0)
+        self.assertEqual(metrics["per_class"]["ship"]["dice_dataset"], 0.0)
         self.assertAlmostEqual(metrics["micro_dice"], 1.0, places=5)
         self.assertAlmostEqual(metrics["focus_dice"], 1.0, places=5)
 
@@ -56,14 +60,47 @@ class StatsTests(unittest.TestCase):
         metrics = scores_from_stats(tp, fp, fn, tn)
         # tp = 0, fp = 0, fn = 1 -> eps / (1 + eps) instead of a 0/0 nan
         self.assertLess(metrics["per_class"]["oil"]["dice"], 1e-6)
+        self.assertLess(metrics["per_class"]["oil"]["dice_dataset"], 1e-6)
         self.assertTrue(np.isfinite(metrics["focus_dice"]))
 
-    def test_absent_and_unpredicted_class_scores_one(self) -> None:
-        """Nothing to find and nothing predicted is a perfect score by construction."""
+    def test_class_without_ground_truth_gains_nothing(self) -> None:
+        """A class that does not occur must not be scored, in either convention.
+
+        Scoring it 1.0 is what a naive ``eps/eps`` gives; on the test split that
+        hands 0.580 (look-alike, absent from 196/338 images) and 0.840 (oil,
+        absent from 284/338) to a model that predicts nothing at all.
+        """
         target = torch.zeros(1, 4, 4, dtype=torch.long)
-        logits = one_hot_logits(target)
+        logits = one_hot_logits(target)  # perfect sea, nothing else
         metrics = scores_from_stats(*batch_stats(logits, target))
-        self.assertAlmostEqual(metrics["per_class"]["ship"]["dice"], 1.0, places=6)
+        ship = metrics["per_class"]["ship"]
+        self.assertEqual(ship["dice"], 0.0)
+        self.assertEqual(ship["dice_dataset"], 0.0)
+        self.assertEqual(ship["images_present"], 0)
+        self.assertEqual(ship["pixels"], 0)
+
+    def test_pooled_score_punishes_false_positives_on_absent_images(self) -> None:
+        """Spraying a class over images that do not contain it must cost pooled dice."""
+        target = torch.zeros(2, 4, 4, dtype=torch.long)
+        target[0, :, :] = 1  # image 0 is all oil, image 1 is all sea
+        predicted = torch.zeros(2, 4, 4, dtype=torch.long)
+        predicted[:, :, :] = 1  # oil predicted everywhere
+        metrics = scores_from_stats(*batch_stats(one_hot_logits(predicted), target))
+        oil = metrics["per_class"]["oil"]
+        self.assertAlmostEqual(oil["dice"], 1.0, places=6)  # found all of it
+        self.assertAlmostEqual(oil["dice_dataset"], 2 * 16 / (2 * 16 + 16), places=6)  # but pays for image 1
+        self.assertLess(oil["dice_dataset"], oil["dice"])
+
+    def test_focus_dice_averages_the_focus_classes_present(self) -> None:
+        target = torch.zeros(1, 4, 4, dtype=torch.long)
+        target[0, 0, 0] = 1  # oil only, no look-alike
+        metrics = scores_from_stats(*batch_stats(one_hot_logits(target), target))
+        oil = metrics["per_class"]["oil"]["dice_dataset"]
+        self.assertAlmostEqual(oil, 1.0, places=6)
+        # look-alike is absent from the batch, so focus dice is the oil score
+        # alone rather than an average with the absent class.
+        self.assertAlmostEqual(metrics["focus_dice"], oil, places=6)
+        self.assertAlmostEqual(metrics["focus_dice_present"], 1.0, places=6)
 
     def test_imagewise_average_differs_from_dataset_pooling(self) -> None:
         # Image 0: a single oil pixel that is missed (dice 0). Image 1: all oil, predicted perfectly (dice 1).
@@ -77,6 +114,7 @@ class StatsTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["per_class"]["oil"]["dice"], 0.5, places=6)  # (0 + 1) / 2
         pooled = 2 * 64 / (2 * 64 + 0 + 1)  # the miss is noise once the pixels are pooled
         self.assertAlmostEqual(metrics["per_class"]["oil"]["dice_dataset"], pooled, places=6)
+        self.assertEqual(metrics["per_class"]["ship"]["images_present"], 0)
 
     def test_confusion_matrix_layout(self) -> None:
         target = torch.zeros(1, 2, 2, dtype=torch.long)

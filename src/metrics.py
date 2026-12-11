@@ -4,10 +4,19 @@
 class; the formulas here are written out explicitly so the reported numbers have
 an unambiguous definition:
 
-* ``imagewise``  - per-class score computed for each image, then averaged
-  (a 2-pixel oil patch counts as much as a 20 000-pixel one);
-* ``dataset``    - per-class score computed on the pooled pixel counts.
+* ``imagewise``  - per-class score computed for each image **that contains the
+  class**, then averaged (a 2-pixel oil patch counts as much as a 20 000-pixel
+  one). Images without the class are excluded from the mean, because scoring
+  them 1.0 (the arithmetic value of ``eps/eps``) would let a model that predicts
+  nothing collect a large "dice" on a rare class: on the test split oil is absent
+  from 284/338 images and look-alike from 196/338, so a model predicting nothing
+  would score 0.840 and 0.580 there, i.e. ``focus_dice`` 0.710, without
+  segmenting a single pixel;
+* ``dataset``    - per-class score computed on the pooled pixel counts (the
+  usual benchmark Dice/IoU). False positives on images without the class do
+  count here, which is what makes it the honest headline for rare classes.
 """
+
 from __future__ import annotations
 
 from typing import Sequence
@@ -19,6 +28,11 @@ from segmentation_models_pytorch.metrics import get_stats
 from src.config import CLASS_NAMES, FOCUS_CLASSES, NUM_CLASSES
 
 EPS = 1e-7
+
+METRIC_NOTE = (
+    "dice/iou/precision/recall are image-wise means over the images that contain the class; "
+    "keys ending in _dataset are pooled over all pixels and images"
+)
 
 
 @torch.no_grad()
@@ -36,6 +50,12 @@ def _scores(tp, fp, fn, tn, eps: float = EPS):
     recall = (tp + eps) / (tp + fn + eps)
     f1 = (2 * tp + eps) / (2 * tp + fp + fn + eps)
     return {"dice": dice, "iou": iou, "precision": precision, "recall": recall, "f1": f1}
+
+
+def per_image_scores(tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor) -> torch.Tensor:
+    """``(N, C)`` dice for every image and class (no zero-division warnings)."""
+    tp, fp, fn = tp.to(torch.float64), fp.to(torch.float64), fn.to(torch.float64)
+    return (2 * tp + EPS) / (2 * tp + fp + fn + EPS)
 
 
 def scores_from_stats(
@@ -56,33 +76,64 @@ def scores_from_stats(
     imagewise = _scores(tp, fp, fn, tn, eps)
     dataset = _scores(tp.sum(0), fp.sum(0), fn.sum(0), tn.sum(0), eps)
 
-    per_class = {
-        name: {
-            "dice": float(imagewise["dice"][:, index].mean()),
-            "iou": float(imagewise["iou"][:, index].mean()),
-            "precision": float(imagewise["precision"][:, index].mean()),
-            "recall": float(imagewise["recall"][:, index].mean()),
-            "f1": float(imagewise["f1"][:, index].mean()),
-            "dice_dataset": float(dataset["dice"][index]),
-            "iou_dataset": float(dataset["iou"][index]),
-            "pixels": int(tp[:, index].sum() + fn[:, index].sum()),
-            "images_present": int((tp[:, index] + fn[:, index] > 0).sum()),
+    present = (tp + fn) > 0  # (N, C): the class occurs in the ground truth
+    present_count = present.sum(0)
+    divisor = present_count.clamp_min(1)
+
+    def imagewise_present(key: str, index: int) -> float:
+        """Mean of ``key`` over the images that contain the class (0.0 if none do)."""
+        if int(present_count[index]) == 0:
+            return 0.0
+        values = torch.where(present[:, index], imagewise[key][:, index], torch.zeros_like(tp[:, index]))
+        return float(values.sum() / divisor[index])
+
+    per_class = {}
+    for index, name in enumerate(class_names):
+        pixels = int(tp[:, index].sum() + fn[:, index].sum())
+        # A pooled score is eps/eps = 1.0 for a class with no ground-truth pixel
+        # (which happens for whole batches); report 0.0 instead so that a caller
+        # which forgets to skip the batch cannot be rewarded for it.
+        per_class[name] = {
+            "dice": imagewise_present("dice", index),
+            "iou": imagewise_present("iou", index),
+            "precision": imagewise_present("precision", index),
+            "recall": imagewise_present("recall", index),
+            "f1": imagewise_present("f1", index),
+            "dice_dataset": float(dataset["dice"][index]) if pixels > 0 else 0.0,
+            "iou_dataset": float(dataset["iou"][index]) if pixels > 0 else 0.0,
+            "precision_dataset": float(dataset["precision"][index]) if pixels > 0 else 0.0,
+            "recall_dataset": float(dataset["recall"][index]) if pixels > 0 else 0.0,
+            "pixels": pixels,
+            "images_present": int(present_count[index]),
         }
-        for index, name in enumerate(class_names)
-    }
 
     # Micro: pool every class and image.
     total_tp, total_fp, total_fn = tp.sum(), fp.sum(), fn.sum()
     micro = _scores(total_tp, total_fp, total_fn, tn.sum(), eps)
 
-    focus_dice = float(np.mean([per_class[class_names[index]]["dice"] for index in focus_classes]))
-    focus_iou = float(np.mean([per_class[class_names[index]]["iou"] for index in focus_classes]))
+    # The headline is the pooled (dataset) score: it is the standard Dice/IoU of the
+    # segmentation literature, it punishes false positives on images where the class
+    # is absent, and it is stable enough to select checkpoints on. Focus classes that
+    # do not occur in the data are left out, so the same definition is meaningful for
+    # a single batch and for a whole split; 0.0 means "no focus class at all here"
+    # and per-batch callers must skip such steps (see SegLitModule._log_scores).
+    focus_names = [class_names[index] for index in focus_classes]
+    with_pixels = [per_class[name] for name in focus_names if per_class[name]["pixels"] > 0]
+    with_images = [per_class[name] for name in focus_names if per_class[name]["images_present"] > 0]
 
     return {
         "per_class": per_class,
-        "focus_dice": focus_dice,
-        "focus_iou": focus_iou,
-        "macro_dice": float(np.mean([per_class[name]["dice"] for name in class_names])),
+        "focus_dice": float(np.mean([entry["dice_dataset"] for entry in with_pixels]))
+        if with_pixels
+        else 0.0,
+        "focus_dice_present": float(np.mean([entry["dice"] for entry in with_images]))
+        if with_images
+        else 0.0,
+        "focus_iou": float(np.mean([entry["iou_dataset"] for entry in with_pixels]))
+        if with_pixels
+        else 0.0,
+        "macro_dice": float(np.mean([per_class[name]["dice_dataset"] for name in class_names])),
+        "macro_dice_present": float(np.mean([per_class[name]["dice"] for name in class_names])),
         "micro_dice": float(micro["dice"]),
         "micro_iou": float(micro["iou"]),
         "num_images": int(tp.shape[0]),
@@ -127,16 +178,18 @@ def pixel_confusion(logits: torch.Tensor, target: torch.Tensor, num_classes: int
 
 
 def format_metrics(metrics: dict, class_names: Sequence[str] = CLASS_NAMES, indent: str = "  ") -> str:
-    lines = []
+    """One line per class: image-wise score over images containing the class, pooled in brackets."""
+    lines = [f"{indent}{METRIC_NOTE}"]
     for name in class_names:
         entry = metrics["per_class"][name]
         lines.append(
-            f"{indent}{name:>9}: dice={entry['dice']:.4f} iou={entry['iou']:.4f} "
-            f"precision={entry['precision']:.4f} recall={entry['recall']:.4f} "
+            f"{indent}{name:>9}: dice={entry['dice']:.4f} [pooled {entry['dice_dataset']:.4f}] "
+            f"iou={entry['iou']:.4f} precision={entry['precision']:.4f} recall={entry['recall']:.4f} "
             f"({entry['images_present']}/{metrics['num_images']} images, {entry['pixels']} px)"
         )
     lines.append(
-        f"{indent}SUMMARY: focus_dice={metrics['focus_dice']:.4f} macro_dice={metrics['macro_dice']:.4f} "
+        f"{indent}SUMMARY: focus_dice={metrics['focus_dice']:.4f} [present-only "
+        f"{metrics['focus_dice_present']:.4f}] macro_dice={metrics['macro_dice']:.4f} "
         f"micro_dice={metrics['micro_dice']:.4f} micro_iou={metrics['micro_iou']:.4f} "
         f"(n={metrics['num_images']})"
     )
@@ -144,9 +197,11 @@ def format_metrics(metrics: dict, class_names: Sequence[str] = CLASS_NAMES, inde
 
 
 __all__ = [
+    "METRIC_NOTE",
     "MetricAccumulator",
     "batch_stats",
     "format_metrics",
+    "per_image_scores",
     "pixel_confusion",
     "scores_from_stats",
 ]

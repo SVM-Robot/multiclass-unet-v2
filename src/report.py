@@ -15,6 +15,7 @@ import torch
 
 from src.config import CLASS_NAMES, FOCUS_CLASSES
 from src.data import load_mask, normalize_image, read_band
+from src.metrics import METRIC_NOTE
 
 
 def eval_dir(run_dir: str | Path, split: str) -> Path:
@@ -34,17 +35,23 @@ def summary_markdown(summary: dict, class_names: Sequence[str] = CLASS_NAMES) ->
     """Markdown table of per-class metrics plus the headline numbers."""
     lines = [
         f"**split `{summary.get('split')}`** - {summary['num_images']} images - "
-        f"**focus dice {summary['focus_dice']:.4f}** - macro dice {summary['macro_dice']:.4f} - "
+        f"**focus dice {summary['focus_dice']:.4f}** (pooled, oil + look-alike) - "
+        f"present-only {summary['focus_dice_present']:.4f} - "
+        f"macro dice {summary['macro_dice']:.4f} - "
         f"micro dice {summary['micro_dice']:.4f}, micro IoU {summary['micro_iou']:.4f}",
         "",
-        "| class | dice | iou | precision | recall | f1 | dice (pooled) | images with class | pixels |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        f"_{METRIC_NOTE}_",
+        "",
+        "| class | dice (present) | dice (pooled) | IoU (pooled) | precision (pooled) | recall (pooled) "
+        "| images with class | pixels |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for name in class_names:
         entry = summary["per_class"][name]
         lines.append(
-            f"| {name} | {entry['dice']:.4f} | {entry['iou']:.4f} | {entry['precision']:.4f} | "
-            f"{entry['recall']:.4f} | {entry['f1']:.4f} | {entry['dice_dataset']:.4f} | "
+            f"| {name} | {entry['dice']:.4f} | {entry['dice_dataset']:.4f} | "
+            f"{entry['iou_dataset']:.4f} | {entry['precision_dataset']:.4f} | "
+            f"{entry['recall_dataset']:.4f} | "
             f"{entry['images_present']}/{summary['num_images']} | {entry['pixels']} |"
         )
     return "\n".join(lines)
@@ -75,7 +82,8 @@ def per_sample_markdown(
     top_n: int = 10,
     worst: bool = True,
 ) -> str:
-    rows = list(rows)
+    # Images without an oil/look-alike pixel have no focus score; see src.metrics.
+    rows = [row for row in rows if row.get("gt_focus_px", 1) > 0]
     ordered = sorted(rows, key=lambda row: row["focus_dice"], reverse=not worst)[:top_n]
     header = "| # | sample | scene | focus dice | " + " | ".join(f"dice {name}" for name in class_names) + " | gt px | pred px |"
     separator = "| --- | --- | --- | --- | " + " | ".join("---" for _ in class_names) + " | --- | --- |"
@@ -127,17 +135,17 @@ def confusion_figure(summary: dict, class_names: Sequence[str] = CLASS_NAMES):
 def per_class_figure(summary: dict, class_names: Sequence[str] = CLASS_NAMES):
     import matplotlib.pyplot as plt
 
-    dice = [summary["per_class"][name]["dice"] for name in class_names]
-    iou = [summary["per_class"][name]["iou"] for name in class_names]
+    dice_present = [summary["per_class"][name]["dice"] for name in class_names]
+    dice_pooled = [summary["per_class"][name]["dice_dataset"] for name in class_names]
     positions = np.arange(len(class_names))
     figure, axis = plt.subplots(figsize=(8, 4))
-    axis.bar(positions - 0.2, dice, width=0.4, label="dice")
-    axis.bar(positions + 0.2, iou, width=0.4, label="IoU")
-    axis.axhline(summary["focus_dice"], color="red", linestyle="--", linewidth=1, label="focus dice (oil+lookalike)")
+    axis.bar(positions - 0.2, dice_present, width=0.4, label="dice (images with the class)")
+    axis.bar(positions + 0.2, dice_pooled, width=0.4, label="dice (pooled pixels)")
+    axis.axhline(summary["focus_dice"], color="red", linestyle="--", linewidth=1, label="focus dice (pooled)")
     axis.set_xticks(positions, class_names)
     axis.set_ylim(0, 1.05)
     axis.set_ylabel("score")
-    axis.set_title("per-class image-wise scores")
+    axis.set_title("per-class dice")
     axis.grid(axis="y", alpha=0.3)
     axis.legend(fontsize=8)
     figure.tight_layout()
@@ -147,12 +155,12 @@ def per_class_figure(summary: dict, class_names: Sequence[str] = CLASS_NAMES):
 def focus_distribution_figure(rows: Iterable[dict]):
     import matplotlib.pyplot as plt
 
-    values = [row["focus_dice"] for row in rows]
+    values = [row["focus_dice"] for row in rows if row.get("gt_focus_px", 1) > 0]
     figure, axis = plt.subplots(figsize=(8, 3.5))
     axis.hist(values, bins=20, range=(0, 1))
-    axis.set_xlabel("per-image focus dice (oil + lookalike)")
+    axis.set_xlabel("per-image focus dice (oil + look-alike present in the image)")
     axis.set_ylabel("images")
-    axis.set_title(f"distribution over {len(values)} images (mean {np.mean(values):.3f})")
+    axis.set_title(f"{len(values)} images containing oil or look-alike (mean {np.mean(values):.3f})")
     figure.tight_layout()
     return figure
 
@@ -212,35 +220,45 @@ def compare_seeds(
         raise FileNotFoundError(f"no run under {runs_root} matching {pattern!r} has an eval_{split} summary")
 
     summaries = [load_summary(run, split) for run in runs]
-    headline = np.array([[summary["per_class"][name]["dice"] for name in class_names] for summary in summaries])
+    pooled = np.array([[summary["per_class"][name]["dice_dataset"] for name in class_names] for summary in summaries])
+    present = np.array([[summary["per_class"][name]["dice"] for name in class_names] for summary in summaries])
     focus = np.array([summary["focus_dice"] for summary in summaries])
+    focus_present = np.array([summary["focus_dice_present"] for summary in summaries])
     micro = np.array([summary["micro_dice"] for summary in summaries])
 
     lines = [
         f"**{len(runs)} runs** (`{pattern}`) on split `{split}`",
         "",
-        "| run | focus dice | micro dice | " + " | ".join(f"dice {name}" for name in class_names) + " |",
-        "| --- | --- | --- | " + " | ".join("---" for _ in class_names) + " |",
+        "| run | focus dice (pooled) | focus dice (present) | micro dice | "
+        + " | ".join(f"dice {name} (pooled)" for name in class_names)
+        + " |",
+        "| --- | --- | --- | --- | " + " | ".join("---" for _ in class_names) + " |",
     ]
     for run, summary in zip(runs, summaries):
-        values = " | ".join(f"{summary['per_class'][name]['dice']:.3f}" for name in class_names)
+        values = " | ".join(f"{summary['per_class'][name]['dice_dataset']:.3f}" for name in class_names)
         lines.append(
-            f"| {run.name} | {summary['focus_dice']:.3f} | {summary['micro_dice']:.3f} | {values} |"
+            f"| {run.name} | {summary['focus_dice']:.3f} | {summary['focus_dice_present']:.3f} | "
+            f"{summary['micro_dice']:.3f} | {values} |"
         )
     lines.append(
         f"| **mean +- std** | {focus.mean():.4f} +- {focus.std():.4f} | "
+        f"{focus_present.mean():.4f} +- {focus_present.std():.4f} | "
         f"{micro.mean():.4f} +- {micro.std():.4f} | "
-        + " | ".join(f"{headline[:, i].mean():.4f} +- {headline[:, i].std():.4f}" for i in range(len(class_names)))
+        + " | ".join(f"{pooled[:, i].mean():.4f} +- {pooled[:, i].std():.4f}" for i in range(len(class_names)))
         + " |"
     )
     report = {
         "runs": [run.name for run in runs],
         "focus_dice_mean": float(focus.mean()),
         "focus_dice_std": float(focus.std()),
+        "focus_dice_present_mean": float(focus_present.mean()),
+        "focus_dice_present_std": float(focus_present.std()),
         "micro_dice_mean": float(micro.mean()),
         "micro_dice_std": float(micro.std()),
-        "per_class_mean": {name: float(headline[:, i].mean()) for i, name in enumerate(class_names)},
-        "per_class_std": {name: float(headline[:, i].std()) for i, name in enumerate(class_names)},
+        "per_class_mean": {name: float(pooled[:, i].mean()) for i, name in enumerate(class_names)},
+        "per_class_std": {name: float(pooled[:, i].std()) for i, name in enumerate(class_names)},
+        "per_class_present_mean": {name: float(present[:, i].mean()) for i, name in enumerate(class_names)},
+        "per_class_present_std": {name: float(present[:, i].std()) for i, name in enumerate(class_names)},
         "focus_classes": [class_names[index] for index in FOCUS_CLASSES],
     }
     return "\n".join(lines), report

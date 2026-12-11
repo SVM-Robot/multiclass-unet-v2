@@ -26,7 +26,7 @@ from src.config import CLASS_NAMES, DATA_ROOT, FOCUS_CLASSES
 from src.data import read_band
 from src.datamodule import PeruDataModule
 from src.lit_module import load_trained_module
-from src.metrics import EPS, MetricAccumulator, batch_stats, pixel_confusion
+from src.metrics import MetricAccumulator, batch_stats, per_image_scores, pixel_confusion
 from src.visualize import save_prediction_panel
 
 
@@ -50,12 +50,6 @@ def resolve_device(device: str) -> str:
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--device cuda was requested but CUDA is not available")
     return device
-
-
-def per_image_scores(tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor, num_classes: int) -> torch.Tensor:
-    """``(N, C)`` dice per image and class (no zero-division warnings)."""
-    tp, fp, fn = tp.to(torch.float64), fp.to(torch.float64), fn.to(torch.float64)
-    return (2 * tp + EPS) / (2 * tp + fp + fn + EPS)
 
 
 @torch.no_grad()
@@ -110,24 +104,30 @@ def main(argv=None) -> int:
         confusion += pixel_confusion(logits, targets, num_classes)
 
         tp, fp, fn, _ = batch_stats(logits, targets, num_classes)
-        dice = per_image_scores(tp, fp, fn, num_classes)
+        dice = per_image_scores(tp, fp, fn)
         focus_index = [index for index in FOCUS_CLASSES if index < num_classes]
         for position, sample_index in enumerate(indices):
             if seen >= limit:
                 break
             seen += 1
             sample = samples[sample_index]
+            # Only the focus classes that are actually present in this image take
+            # part in the per-image focus score (see src.metrics for why).
+            present_focus = [
+                index for index in focus_index if int(tp[position, index] + fn[position, index]) > 0
+            ]
             row = {
                 "index": sample_index,
                 "sample_id": sample.sample_id,
                 "mask_id": sample.mask_id,
                 "scene_id": sample.scene_id,
-                "focus_dice": float(dice[position, focus_index].mean()),
+                "focus_dice": float(dice[position, present_focus].mean()) if present_focus else 0.0,
                 "gt_focus_px": int(torch.isin(targets[position], torch.tensor(focus_index)).sum()),
                 "pred_focus_px": int(torch.isin(logits[position].argmax(0), torch.tensor(focus_index)).sum()),
             }
             for class_index, name in enumerate(class_names):
                 row[f"dice_{name}"] = float(dice[position, class_index])
+                row[f"gt_px_{name}"] = int(tp[position, class_index] + fn[position, class_index])
             rows.append(row)
 
     summary = accumulator.compute()
@@ -143,9 +143,11 @@ def main(argv=None) -> int:
     (output_dir / f"summary_{args.split}.json").write_text(json.dumps(summary, indent=2))
     np.save(output_dir / f"confusion_{args.split}.npy", confusion)
 
-    fieldnames = ["index", "sample_id", "mask_id", "scene_id", "focus_dice", "gt_focus_px", "pred_focus_px"] + [
-        f"dice_{name}" for name in class_names
-    ]
+    fieldnames = (
+        ["index", "sample_id", "mask_id", "scene_id", "focus_dice", "gt_focus_px", "pred_focus_px"]
+        + [f"dice_{name}" for name in class_names]
+        + [f"gt_px_{name}" for name in class_names]
+    )
     with open(output_dir / f"per_sample_{args.split}.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
@@ -171,7 +173,9 @@ def main(argv=None) -> int:
 @torch.no_grad()
 def write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels) -> None:
     """Panel for the worst focus-dice images plus a random subset of the rest."""
-    ranked = sorted(rows, key=lambda row: row["focus_dice"])
+    # Images without an oil/look-alike pixel have no focus score to speak of.
+    rankable = [row for row in rows if row["gt_focus_px"] > 0] or rows
+    ranked = sorted(rankable, key=lambda row: row["focus_dice"])
     worst = ranked[: max(1, args.save_panels // 2)]
     chosen = {row["index"] for row in worst}
     remaining = [row for row in ranked if row["index"] not in chosen]

@@ -163,7 +163,7 @@ python -m src.train --data-root /path/to/peru --output-dir runs/dev --encoder re
 | optimiser | Adam, lr 1e-3 | `--optimizer adamw --weight-decay 1e-5` is the alternative |
 | schedule | off | `--lr-scheduler` adds `ReduceLROnPlateau` on `val_focus_dice` |
 | precision | auto | `bf16-mixed` on GPU, `32-true` on CPU; `--precision 32-true` forces full fp32 |
-| monitor | `val_focus_dice` | never ship/land |
+| monitor | `val_focus_dice` | pooled dice of oil + look-alike; never ship/land |
 
 Outputs per run: `best.ckpt`, `last.ckpt`, `logs/` (CSV, always on), `train_args.json`, and after
 evaluation `eval_val/` + `eval_test/` with `summary_*.json`, `per_sample_*.csv`, `confusion_*.npy`,
@@ -184,19 +184,33 @@ srun -A NN8106K -p accel --gpus-per-node=1 --mem-per-gpu=16G -t 00:20:00 bash sc
 python -m src.evaluate --checkpoint runs/unetpp_r34_seed42/best.ckpt --split test [--device cuda]
 ```
 
-* per-class image-wise **dice / IoU / precision / recall / f1** plus the pooled (`dataset`) variant;
-* `focus_dice`, macro dice, micro dice/IoU, a 5×5 pixel confusion matrix, and the predicted vs. true
-  pixel share (catches collapse onto sea);
-* `per_sample_*.csv` ranks images by focus dice, so the failure cases are inspectable;
+* per-class **dice (present)**, **dice / IoU / precision / recall (pooled)**, `images_present`, `pixels`;
+* `focus_dice` (the headline), `focus_dice_present`, macro dice, micro dice/IoU, a 5×5 pixel confusion
+  matrix, and the predicted vs. true pixel share (catches collapse onto sea);
+* `per_sample_*.csv` with per-image dice, per-class ground-truth pixel counts and focus-dice ranking;
 * `panels/*.png` for the worst focus-dice images plus a random subset.
 
-Definitions are spelled out in `src/metrics.py`: *image-wise* averages a per-image score (a 2-pixel
-oil patch counts as much as a 20 000-pixel one), *dataset* pools the pixels. Both are reported, never
-mixed.
+### Metric conventions (read this before quoting a number)
 
-Note the split statistics when reading numbers: the val split has oil in only 13/81 images, and the
-test split has annotated oil in 54/338 and ships in 14/338 — per-class scores are noisy there, which
-is why checkpoint selection uses oil + look-alike and the seeds are averaged.
+| name in the JSON | meaning |
+| --- | --- |
+| `per_class[c]["dice"]` | image-wise: mean over the images **that contain class c** (a 2-pixel oil patch counts as much as a 20 000-pixel one) |
+| `per_class[c]["dice_dataset"]` | pooled: Dice over all pixels of the split, false positives included (the standard benchmark Dice) |
+| `focus_dice` | mean of the pooled dice of **oil** and **look-alike** — the headline and the selection metric |
+| `focus_dice_present` | the same pair restricted to the images that contain them |
+| `micro_*` | every class and pixel pooled into one number |
+
+*An absent class is never scored.* The arithmetic `eps/eps` of an empty denominator is 1.0, which
+would hand a model that predicts nothing a large score on a rare class: on the test split look-alike
+is absent from 196/338 images and oil from 284/338, so an empty prediction would collect **0.580 and
+0.840 "dice"** and a null model would land at `focus_dice ≈ 0.710` while segmenting nothing at all.
+Per-class image-wise scores therefore average only the images where the class occurs (and `0.0` is
+reported for a class with no ground-truth pixel at all); `tests/test_metrics.py` pins both behaviours,
+and a training batch where a class is missing contributes no value to that class's epoch metric.
+
+Split statistics when reading numbers: the val split has oil in 13/81 images and look-alike in 28/81,
+the test split oil in 54/338, look-alike in 142/338, ships in 14/338. Rare-class numbers are noisy
+there, which is why selection uses oil + look-alike and runs are repeated over seeds.
 
 ---
 

@@ -6,7 +6,7 @@ from typing import Optional, Sequence
 import torch
 from lightning.pytorch import LightningModule
 
-from src.config import CLASS_NAMES, NUM_CLASSES
+from src.config import CLASS_NAMES, FOCUS_CLASSES, NUM_CLASSES
 from src.losses import ComboLoss
 from src.metrics import batch_stats, scores_from_stats
 from src.model import build_model
@@ -97,17 +97,39 @@ class SegLitModule(LightningModule):
         return scores_from_stats(*batch_stats(logits, target, self.hparams.num_classes))
 
     def _log_scores(self, prefix: str, scores: dict, prog_bar: bool = False) -> None:
-        self.log(
-            f"{prefix}_focus_dice",
-            scores["focus_dice"],
-            on_step=False,
-            on_epoch=True,
-            prog_bar=prog_bar,
-            sync_dist=True,
-        )
-        self.log(f"{prefix}_macro_dice", scores["macro_dice"], on_step=False, on_epoch=True, sync_dist=True)
+        """Log this batch's pooled scores; Lightning averages them over the epoch.
+
+        A pooled per-class score is 1.0 by construction when the class has no
+        pixel in the batch, so such batches are skipped instead of averaged in
+        (Lightning reduces only the steps that logged a key). ``focus_dice`` is
+        the selection metric (``MONITOR``) and averages the focus classes that
+        occur in the batch, so the epoch value is a pooled mean over the batches
+        that had something to find - a lower bound of the exact split-level
+        number that ``src.evaluate`` reports, never an inflated one.
+        """
+        focus_names = [CLASS_NAMES[index] for index in FOCUS_CLASSES]
+        focus_entries = [scores["per_class"][name] for name in focus_names]
+        if any(entry["pixels"] > 0 for entry in focus_entries):
+            self.log(
+                f"{prefix}_focus_dice",
+                scores["focus_dice"],
+                on_step=False,
+                on_epoch=True,
+                prog_bar=prog_bar,
+                sync_dist=True,
+            )
+            self.log(
+                f"{prefix}_focus_dice_present",
+                scores["focus_dice_present"],
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
         for name, entry in scores["per_class"].items():
-            self.log(f"{prefix}_dice_{name}", entry["dice"], on_step=False, on_epoch=True, sync_dist=True)
+            if entry["pixels"] > 0:
+                self.log(
+                    f"{prefix}_dice_{name}", entry["dice_dataset"], on_step=False, on_epoch=True, sync_dist=True
+                )
 
     # ------------------------------------------------------------------ steps
     def training_step(self, batch, batch_idx):

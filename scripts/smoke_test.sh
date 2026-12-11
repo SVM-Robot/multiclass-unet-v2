@@ -47,7 +47,6 @@ python -u -m src.train \
     --batch-size 2 \
     --num-workers 2 \
     --limit-train-batches 4 \
-    --limit-val-batches 2 \
     --patience 0
 
 echo "=== evaluation on val ==="

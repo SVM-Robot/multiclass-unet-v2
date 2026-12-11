@@ -25,6 +25,8 @@ def write_run(root: Path, split: str = "test", focus: float = 0.42, num_images: 
             "f1": 0.45,
             "dice_dataset": 0.55,
             "iou_dataset": 0.42,
+            "precision_dataset": 0.6,
+            "recall_dataset": 0.35,
             "pixels": 1000,
             "images_present": 2,
         }
@@ -33,8 +35,10 @@ def write_run(root: Path, split: str = "test", focus: float = 0.42, num_images: 
     summary = {
         "per_class": per_class,
         "focus_dice": focus,
+        "focus_dice_present": focus + 0.05,
         "focus_iou": 0.3,
         "macro_dice": 0.5,
+        "macro_dice_present": 0.5,
         "micro_dice": 0.9,
         "micro_iou": 0.8,
         "num_images": num_images,
@@ -79,7 +83,7 @@ class ReportTests(unittest.TestCase):
         for name in CLASS_NAMES:
             self.assertIn(name, text)
         self.assertIn("0.4200", text)
-        self.assertIn("| class | dice |", text)
+        self.assertIn("| class | dice (present) | dice (pooled) |", text)
 
     def test_per_sample_parsing_and_ordering(self) -> None:
         run = write_run(self.root / "run", num_images=4)
