@@ -35,8 +35,8 @@ echo "=== 1 smoke epoch ==="
 rm -rf "${SMOKE_DIR}"
 python -u -m src.train \
     --data-root "${DATA_ROOT}" \
-    --output-dir "${SMOKE_DIR}" \
-    --run-name smoke \
+    --output-dir "${REPO_DIR}/runs" \
+    --run-name "_smoke" \
     --arch unetplusplus \
     --encoder resnet18 \
     --encoder-weights none \

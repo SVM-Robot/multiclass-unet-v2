@@ -42,6 +42,10 @@ ENCODER=resnet34
 ENCODER_WEIGHTS=imagenet  # 'none' trains from scratch
 CHANNELS=1                # the three stored channels are identical; 1 is enough
 EPOCHS=60
+# Early stopping off: val_focus_dice is computed on 13 oil and 28 look-alike images, so it swings
+# by +-0.5 between epochs and patience 10 picks a lucky epoch. Train all 60 epochs and let the
+# best checkpoint (still selected on val_focus_dice) decide; set to e.g. 25 if you want the brake.
+PATIENCE=0
 BATCH_SIZE=8
 LR=1e-3
 SAVE_PANELS=8
@@ -76,13 +80,14 @@ python -c "import torch, segmentation_models_pytorch as smp; print('torch', torc
 
 python -u -m src.train \
     --data-root "${DATA_ROOT}" \
-    --output-dir "${RUN_DIR}" \
+    --output-dir "${OUTPUT_ROOT}" \
     --run-name "${RUN_NAME}_seed${SEED}" \
     --arch "${ARCH}" \
     --encoder "${ENCODER}" \
     --encoder-weights "${ENCODER_WEIGHTS}" \
     --channels "${CHANNELS}" \
     --epochs "${EPOCHS}" \
+    --patience "${PATIENCE}" \
     --batch-size "${BATCH_SIZE}" \
     --lr "${LR}" \
     --seed "${SEED}" \

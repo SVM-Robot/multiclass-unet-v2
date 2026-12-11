@@ -152,14 +152,14 @@ python -m src.summarize_seeds --runs-root runs --pattern 'unetpp_r34_seed*' --sp
 python -m src.summarize_seeds --run unetpp_r34_seed42 --run unetpp_r34_seed1 --split test   # pick runs
 
 # one run interactively
-python -m src.train --data-root /path/to/peru --output-dir runs/dev --encoder resnet18 \
+python -m src.train --data-root /path/to/peru --output-dir runs --run-name dev --encoder resnet18 \
     --encoder-weights none --encoder-depth 3 --decoder-channels 32 16 8 --epochs 2 \
-    --limit-train-batches 4 --limit-val-batches 2
+    --limit-train-batches 4
 ```
 
 | knob | default | notes |
 | --- | --- | --- |
-| epochs | 60 | early stopping on `val_focus_dice` (patience 10) |
+| epochs | 60 | `scripts/osf_multi1.sh` sets `PATIENCE=0`: with 13 oil / 28 look-alike val images `val_focus_dice` swings by ±0.5 per epoch, so patience 10 stops a seed at a noise peak; `--patience 25` re-enables the brake |
 | batch size | 8 | 512² patches |
 | optimiser | Adam, lr 1e-3 | `--optimizer adamw --weight-decay 1e-5` is the alternative |
 | schedule | off | `--lr-scheduler` adds `ReduceLROnPlateau` on `val_focus_dice` |

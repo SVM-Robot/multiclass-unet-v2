@@ -36,9 +36,9 @@ MONITOR = "val_focus_dice"
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT, help="dataset root (contains manifests/)")
-    parser.add_argument("--output-dir", type=Path, default=None, help=f"default: {OUTPUT_ROOT}/<run-name>")
-    parser.add_argument("--run-name", type=str, default="unetpp_r34")
-    parser.add_argument("--cache-dir", type=Path, default=None, help="class-frequency cache (default: <output-dir>/../_cache)")
+    parser.add_argument("--output-dir", type=Path, default=None, help=f"parent directory of the run (default: {OUTPUT_ROOT})")
+    parser.add_argument("--run-name", type=str, default="unetpp_r34", help="sub-directory of --output-dir that holds this run")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="class-frequency cache (default: <output-dir>/_cache)")
 
     parser.add_argument("--arch", choices=sorted(ARCHITECTURES), default="unetplusplus")
     parser.add_argument("--encoder", type=str, default="resnet34")
@@ -102,11 +102,22 @@ def parse_args(argv=None):
 
 
 class EpochPrinter(Callback):
-    """One line per epoch, read from the metrics Lightning has already reduced.
+    """Two lines per epoch (validation, then training), read from the metrics Lightning has
+    already reduced; ``on_fit_start`` explains the ordering once.
 
     The internal logger connector reduces the ``on_epoch=True`` values before any
     user callback runs, so these are the current epoch's numbers.
     """
+
+    def on_fit_start(self, trainer, pl_module):
+        if not trainer.is_global_zero:
+            return
+        print(
+            'log: two lines per epoch - the "val_*" line is printed before the "train_*" line of '
+            "the same epoch number, because Lightning runs the train-epoch-end callback after "
+            "validation has finished",
+            flush=True,
+        )
 
     def on_train_epoch_end(self, trainer, pl_module):
         if not trainer.is_global_zero or trainer.sanity_checking:
@@ -115,7 +126,7 @@ class EpochPrinter(Callback):
         if "train_loss" not in metrics:
             return
         print(
-            f"epoch={trainer.current_epoch + 1:03d} "
+            f"epoch={trainer.current_epoch + 1:03d}/{trainer.max_epochs:03d} "
             f"train_loss={_f(metrics.get('train_loss')):.4f} "
             f"train_focus_dice={_f(metrics.get('train_focus_dice')):.4f}",
             flush=True,
@@ -128,7 +139,7 @@ class EpochPrinter(Callback):
         if "val_loss" not in metrics:
             return
         print(
-            f"epoch={trainer.current_epoch + 1:03d} "
+            f"epoch={trainer.current_epoch + 1:03d}/{trainer.max_epochs:03d} "
             f"val_loss={_f(metrics.get('val_loss')):.4f} "
             f"val_focus_dice={_f(metrics.get('val_focus_dice')):.4f} "
             f"val_focus_dice_present={_f(metrics.get('val_focus_dice_present')):.4f} "
@@ -210,9 +221,9 @@ def train_frequencies(datamodule: PeruDataModule, cache_path: Path) -> np.ndarra
 def main(argv=None) -> int:
     args = parse_args(argv)
 
-    run_dir = Path(args.output_dir) if args.output_dir else Path(OUTPUT_ROOT) / args.run_name
+    run_dir = Path(args.output_dir or OUTPUT_ROOT) / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = Path(args.cache_dir) if args.cache_dir else run_dir.parent / "_cache"
+    cache_dir = Path(args.cache_dir) if args.cache_dir else Path(args.output_dir or OUTPUT_ROOT) / "_cache"
     (run_dir / "train_args.json").write_text(json.dumps(vars(args), indent=2, default=str))
 
     L.seed_everything(args.seed, workers=True)
