@@ -1,0 +1,245 @@
+# osf_multiclass1 — UNet++ (SMP) baseline on the Peruvian SAR oil-spill benchmark
+
+Clean, self-contained baseline for **5-class semantic segmentation** of Sentinel-1 SAR patches
+(`0 sea · 1 oil · 2 lookalike · 3 ship · 4 land`) using
+[`segmentation-models-pytorch`](https://github.com/qubvel-org/segmentation_models.pytorch) **UNet++**.
+
+Dataset: *Peruvian Coastal Sentinel-1 SAR Oil Spill Segmentation Dataset* —
+2,013 patches (512×512 uint8, 3 identical VV channels), 40 acquisitions, predefined
+incident-separated partitions **train 1594 / val 81 / test 338**.
+
+Headline metric: **focus dice** = mean of the oil and look-alike dice (the two classes the benchmark
+is about; sea/land/ship are also reported).
+
+---
+
+## 1. What to change before running
+
+Everything lives in two places:
+
+| where | what |
+| --- | --- |
+| `src/config.py` | `DATA_ROOT` (dataset root) and `OUTPUT_ROOT` (where runs are written) |
+| `scripts/osf_multi1.sh` | same paths again, plus the Slurm `#SBATCH` header, seeds, and hyperparameters |
+
+Command-line flags override the config defaults (`--data-root`, `--output-dir`).
+
+---
+
+## 2. Install
+
+```bash
+git clone <this repo> && cd osf_multiclass1
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+On the NRIS cluster the prepared environment is `/cluster/projects/nn8106k/svm/venv-lite`
+(torch 2.14 + cu130, lightning 2.6.5, SMP 0.6.0). It is an **aarch64** environment, so it only runs
+on the GPU partition (`accel`), not on the x86 login node.
+
+---
+
+## 3. The channel question (three identical channels)
+
+Each patch is stored as `512×512×3`, but all three channels are the same VV intensity
+(`info.md` §4). Feeding the redundancy to the network only triples the first convolution's cost and
+makes the ImageNet stem meaningful for a channel it never saw.
+
+**Default: `--channels 1`** — read band 1 only, `in_channels=1`.
+
+SMP handles this correctly: when pretrained weights are requested with `in_channels=1`,
+`patch_first_conv` sets the stem to `weight.sum(dim=1, keepdim=True)`
+(`segmentation_models_pytorch/encoders/_utils.py`) — the sum (3× the mean) of the three RGB
+kernels, which is exactly the right reduction for a replicated grayscale input; the constant factor
+is absorbed by the BatchNorm after the stem. `tests/test_model.py::PretrainedStemTests` asserts this
+against a 3-channel reference.
+
+`--channels 3` (replicate band 1 three times) is available for an ablation; it is *not* a different
+input, just a different stem shape.
+
+---
+
+## 4. Splits and seeds
+
+* The partitions come from `manifests/patch_manifest.tsv` and are **never re-derived**. They are
+  incident-separated (no acquisition crosses a split), which is the point of the benchmark —
+  cross-validation would mix incidents and destroy comparability.
+* `src.datamodule` asserts the expected counts (1594/81/338) and fails loudly otherwise
+  (`--allow-split-mismatch` to opt out for another dataset version).
+* Uncertainty is therefore measured over **seeds**, not folds: `osf_multi1.sh` runs one Slurm array
+  task per seed (`SEEDS=(42 1 2)`) and `python -m src.summarize_seeds` reports mean ± std.
+* Augmentation draws from the global numpy RNG, seeded per dataloader worker
+  (`src/datamodule.seed_worker`), so workers and epochs see different transforms — with a fixed seed
+  the whole run stays reproducible.
+* Augmentation is **geometric only** (rot90, h/v flip). Photometric jitter is excluded: the 8-bit
+  values are calibrated SAR intensities and brightness/contrast jitter would corrupt the radiometric
+  signal that separates oil from look-alikes.
+
+Normalisation is the one documented in `info.md`: `(x / 255 − 0.4854) / 0.1782`.
+
+---
+
+## 5. Model
+
+```python
+smp.UnetPlusPlus(
+    encoder_name="resnet34", encoder_weights="imagenet", in_channels=1, classes=5,
+    encoder_depth=5, decoder_channels=(256, 128, 64, 32, 16),
+)
+```
+
+`--arch unetplusplus|unet|manet` switches the decoder while keeping the encoder identical, so
+architecture comparisons change exactly one thing. (Only the SMP decoders that share the
+`encoder_depth` + sequence `decoder_channels` contract are exposed, which is what makes that
+guarantee hold.) `--decoder-attention scse` adds the SMP attention module to UNet++/MAnet.
+`--encoder-weights none` trains from scratch (no Hugging Face download); SMP 0.6.0 pulls weights
+from `smp-hub/<encoder>.<tag>`, so on an offline machine pre-populate `$HF_HOME` or use `none`.
+
+---
+
+## 6. Loss
+
+```
+L = L_pixel + dice_weight · L_dice          # defaults: seg_loss="ce", dice_weight=1.0
+
+L_pixel = CrossEntropyLoss(weight=w)                (--seg-loss ce)
+        | FocalLoss(mode="multiclass", gamma=2, class_weights=w)   (--seg-loss focal)
+        | SoftCrossEntropyLoss(smooth_factor)       (--seg-loss ce_smooth, unweighted)
+L_dice  = DiceLoss(mode="multiclass", class_weights=w)
+```
+
+Why this shape:
+
+* **CE** trains every pixel of every class and is stable; the class weights `w` stop it from
+  collapsing onto sea (84 % of all pixels).
+* **Dice** is what the benchmark reports, and its per-class normalisation is scale-invariant — a
+  2 000-pixel oil patch and a 200 000-pixel look-alike region contribute comparably. Without it the
+  rare classes are learned last and worst.
+* `--seg-loss focal` (`γ=2`) is the cheap alternative when the easy sea pixels dominate the gradient;
+  `ce_smooth` (label smoothing) cannot take class weights (SMP's `SoftCrossEntropyLoss` has no
+  `weight` argument) and raises instead of silently ignoring them.
+
+Class weights (`--class-weights`, default **invfreq**):
+
+```
+w_c = clip( sqrt(median_freq / freq_c), min_weight=0.5, max_weight=5.0 )
+```
+
+computed from the **training split pixels only** and cached under `runs/_cache/`. For this dataset
+the training shares are sea 83.47 %, oil 7.10 %, look-alike 4.54 %, ship 0.138 %, land 4.75 %, giving
+
+| sea | oil | lookalike | ship | land |
+| --- | --- | --- | --- | --- |
+| 0.50 | 0.82 | 1.02 | 5.00 | 1.00 |
+
+The square root damps the ratios and the cap matters: `ship` is 0.14 % of the pixels and would
+otherwise get a weight ≈ 35× sea, which destabilises training. `--class-weights uniform` disables
+weighting, `--class-weights prior` uses a fixed `[0.5, 2, 2, 1, 1]` prior. The exact vector is printed
+at the start of every run.
+
+---
+
+## 7. Training
+
+```bash
+# final job: 3 seeds as a Slurm array, then evaluation on val + test
+sbatch scripts/osf_multi1.sh
+sbatch scripts/osf_multi1.sh --epochs 20 --dice-weight 0.5     # extra flags reach src.train
+
+# aggregate the seeds afterwards
+python -m src.summarize_seeds --runs-root runs --pattern 'unetpp_r34_seed*' --split test
+
+# one run interactively
+python -m src.train --data-root /path/to/peru --output-dir runs/dev --encoder resnet18 \
+    --encoder-weights none --encoder-depth 3 --decoder-channels 32 16 8 --epochs 2 \
+    --limit-train-batches 4 --limit-val-batches 2
+```
+
+| knob | default | notes |
+| --- | --- | --- |
+| epochs | 60 | early stopping on `val_focus_dice` (patience 10) |
+| batch size | 8 | 512² patches |
+| optimiser | Adam, lr 1e-3 | `--optimizer adamw --weight-decay 1e-5` is the alternative |
+| schedule | off | `--lr-scheduler` adds `ReduceLROnPlateau` on `val_focus_dice` |
+| precision | auto | `bf16-mixed` on GPU, `32-true` on CPU; `--precision 32-true` forces full fp32 |
+| monitor | `val_focus_dice` | never ship/land |
+
+Outputs per run: `best.ckpt`, `last.ckpt`, `logs/` (CSV, always on), `train_args.json`, and after
+evaluation `eval_val/` + `eval_test/` with `summary_*.json`, `per_sample_*.csv`, `confusion_*.npy`,
+`panels/*.png`. Add `--tensorboard` to also write `tb_logs/` (needs the optional `tensorboard`
+package; the prepared venv does not ship it).
+
+Verification shortcut (unit tests + one tiny epoch + evaluation, GPU node):
+
+```bash
+srun -A NN8106K -p accel --gpus-per-node=1 --mem-per-gpu=16G -t 00:20:00 bash scripts/smoke_test.sh
+```
+
+---
+
+## 8. Evaluation
+
+```bash
+python -m src.evaluate --checkpoint runs/unetpp_r34_seed42/best.ckpt --split test [--device cuda]
+```
+
+* per-class image-wise **dice / IoU / precision / recall / f1** plus the pooled (`dataset`) variant;
+* `focus_dice`, macro dice, micro dice/IoU, a 5×5 pixel confusion matrix, and the predicted vs. true
+  pixel share (catches collapse onto sea);
+* `per_sample_*.csv` ranks images by focus dice, so the failure cases are inspectable;
+* `panels/*.png` for the worst focus-dice images plus a random subset.
+
+Definitions are spelled out in `src/metrics.py`: *image-wise* averages a per-image score (a 2-pixel
+oil patch counts as much as a 20 000-pixel one), *dataset* pools the pixels. Both are reported, never
+mixed.
+
+Note the split statistics when reading numbers: the val split has oil in only 13/81 images, and the
+test split has annotated oil in 54/338 and ships in 14/338 — per-class scores are noisy there, which
+is why checkpoint selection uses oil + look-alike and the seeds are averaged.
+
+---
+
+## 9. Notebook
+
+`notebooks/inspect_results.ipynb` — edit the paths in the first cell (`REPO_ROOT`, `RUN_DIR`,
+`DATA_ROOT`, `CHECKPOINT`), then run. It shows the per-class table, the confusion matrix, per-class
+bars, the worst/best images, the saved panels, live single-sample inference, and the seed comparison.
+It runs on CPU, so clone + download the checkpoint is enough. All logic lives in `src/report.py`.
+
+---
+
+## 10. A/B checklist
+
+Change one thing at a time, always against the same fixed split:
+
+1. `--arch unetplusplus` vs `unet` vs `manet` (same encoder) — the architecture effect.
+2. `--encoder-weights imagenet` vs `none` — does pretraining transfer to 8-bit SAR?
+3. `--channels 1` vs `3`.
+4. `--seg-loss ce` vs `focal`.
+5. `--class-weights invfreq` vs `uniform` vs `prior`.
+6. `--encoder resnet34` vs `efficientnet-b0` / `tu-*`.
+7. `--decoder-attention scse`.
+8. `--dice-weight 1.0` vs `0.5` / `2.0`.
+
+---
+
+## 11. Layout
+
+```
+src/config.py         paths + dataset constants (EDIT ME)
+src/data.py           manifest parsing, patch loading, normalisation, augmentation
+src/datamodule.py     LightningDataModule, worker seeding
+src/model.py          SMP model factory (arch/encoder/depth/attention)
+src/losses.py         combo loss + class-weight strategies
+src/metrics.py        confusion statistics -> dice/IoU/precision/recall/f1
+src/lit_module.py     LightningModule + checkpoint loading
+src/train.py          training entry point
+src/evaluate.py       evaluation entry point (CPU-capable)
+src/report.py         analysis helpers used by the notebook
+src/summarize_seeds.py  mean +- std across runs
+src/visualize.py      palette, error maps, panels
+scripts/osf_multi1.sh   final Slurm array job (train + evaluate per seed)
+scripts/smoke_test.sh   quick end-to-end check
+tests/                  unittest suite (no pytest needed)
+```
