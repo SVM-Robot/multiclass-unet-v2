@@ -62,4 +62,31 @@ python -u -m src.evaluate \
 echo "=== seed aggregation ==="
 python -m src.summarize_seeds --runs-root "${REPO_DIR}/runs" --pattern '_smoke' --split val
 
+echo "=== notebook helpers (src.report) ==="
+python - <<PY
+import matplotlib
+matplotlib.use("Agg")
+from pathlib import Path
+
+from src import report
+from src.config import CLASS_NAMES
+from src.lit_module import load_trained_module
+
+run = Path("${SMOKE_DIR}")
+summary = report.load_summary(run, "val")
+print(report.summary_markdown(summary, CLASS_NAMES).splitlines()[0])
+
+module, _ = load_trained_module(run / "best.ckpt", map_location="cpu")
+result = report.predict_sample(module, Path("${DATA_ROOT}"), "val", index=0, device="cpu")
+report.sample_figure(result, CLASS_NAMES).savefig(run / "check_sample_figure.png", dpi=60)
+print(f"predict_sample ok {result['sample_id']} focus_dice={result['metrics']['focus_dice']:.4f}")
+
+rows = report.load_per_sample(run, "val")
+report.confusion_figure(summary, CLASS_NAMES).savefig(run / "check_confusion.png", dpi=60)
+report.per_class_figure(summary, CLASS_NAMES).savefig(run / "check_per_class.png", dpi=60)
+report.focus_distribution_figure(rows).savefig(run / "check_focus_hist.png", dpi=60)
+print(report.per_sample_markdown(rows, CLASS_NAMES, top_n=1).splitlines()[0])
+print("notebook helpers OK")
+PY
+
 echo "=== smoke OK ==="
