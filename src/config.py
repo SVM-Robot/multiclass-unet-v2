@@ -33,9 +33,17 @@ NORM_STD = 0.1782
 
 # The released patches store the same VV band in three identical channels.
 # ``channels=1`` is the default: SMP maps a 3-channel ImageNet stem onto a
-# single input channel by averaging the three convolution kernels (see
-# segmentation_models_pytorch/encoders/_utils.py::patch_first_conv).
+# single input channel by summing the three convolution kernels (see
+# segmentation_models_pytorch/encoders/_utils.py::patch_first_conv); exact for
+# replicated input.
 DEFAULT_CHANNELS = 1
+
+# Printed above every metric table. Lives here, not in src/metrics.py, so the
+# analysis helpers (src/report.py) can be imported without torch.
+METRIC_NOTE = (
+    "dice/iou/precision/recall are image-wise means over the images that contain the class; "
+    "keys ending in _dataset are pooled over all pixels and images"
+)
 
 # Seeds used by scripts/osf_multi1.sh (one job per seed).
 DEFAULT_SEEDS = (42, 1, 2)

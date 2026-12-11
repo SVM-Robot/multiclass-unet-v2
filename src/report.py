@@ -1,7 +1,13 @@
-"""Analysis helpers shared by ``notebooks/inspect_results.ipynb`` and ``src.summarize_seeds``.
+"""Analysis helpers shared by the notebooks and ``src.summarize_seeds``.
 
-Everything the notebook shows is computed here, so the notebook stays thin and
-these functions remain testable without a kernel.
+Everything the notebooks show is computed here, so they stay thin and these
+functions remain testable without a kernel.
+
+Importing this module needs **numpy only** (plus matplotlib for the figures):
+torch, rasterio and segmentation-models-pytorch are imported inside
+:func:`predict_sample`, which is the single function that needs them. That is
+what lets ``notebooks/summarize_seeds.ipynb`` run on the light
+``venv-notebook`` environment.
 """
 from __future__ import annotations
 
@@ -11,11 +17,8 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 import numpy as np
-import torch
 
-from src.config import CLASS_NAMES, FOCUS_CLASSES
-from src.data import load_mask, normalize_image, read_band
-from src.metrics import METRIC_NOTE
+from src.config import CLASS_NAMES, FOCUS_CLASSES, METRIC_NOTE
 
 
 def eval_dir(run_dir: str | Path, split: str) -> Path:
@@ -29,6 +32,22 @@ def load_summary(run_dir: str | Path, split: str) -> dict:
             f"{path} does not exist yet. Run: python -m src.evaluate --checkpoint <run>/best.ckpt --split {split}"
         )
     return json.loads(path.read_text())
+
+
+def is_stale_summary(summary: dict) -> bool:
+    """True for a summary written before the absent-class metric fix.
+
+    Such files (no ``focus_dice_present`` key) still contain the inflated
+    ``eps/eps`` per-class scores, so they must not be averaged together with new
+    ones; regenerate with ``python -m src.evaluate --checkpoint <run>/best.ckpt``.
+    """
+    return "focus_dice_present" not in summary
+
+
+STALE_NOTE = (
+    "_entries marked \\* were written before the absent-class metric fix; they still use the old "
+    "inflated per-image dice - re-run `python -m src.evaluate --checkpoint <run>/best.ckpt`_"
+)
 
 
 def summary_markdown(summary: dict, class_names: Sequence[str] = CLASS_NAMES) -> str:
@@ -176,9 +195,11 @@ def show_image(path: str | Path):
     return plt.imread(path)
 
 
-@torch.no_grad()
 def predict_sample(module, data_root: str | Path, split: str, index: int, device: str = "cpu") -> dict:
-    """Run a single dataset sample through a loaded module."""
+    """Run a single dataset sample through a loaded module (needs torch)."""
+    import torch
+
+    from src.data import load_mask, normalize_image, read_band
     from src.datamodule import PeruDataModule
 
     channels = int(module.hparams.in_channels)
@@ -189,7 +210,8 @@ def predict_sample(module, data_root: str | Path, split: str, index: int, device
     raw = read_band(sample.image_path)
     target = load_mask(sample.label_path)
     tensor = torch.from_numpy(np.repeat(normalize_image(raw)[None], channels, axis=0))[None]
-    logits = module.to(device)(tensor.to(device)).float().cpu()
+    with torch.no_grad():
+        logits = module.to(device)(tensor.to(device)).float().cpu()
     prediction = logits[0].argmax(0).numpy().astype(np.int64)
 
     from src.metrics import batch_stats, scores_from_stats
@@ -205,29 +227,86 @@ def predict_sample(module, data_root: str | Path, split: str, index: int, device
     }
 
 
-def compare_seeds(
+def list_runs(runs_root: str | Path, split: str = "test", pattern: str = "*") -> list[Path]:
+    """Run directories under ``runs_root`` that have an ``eval_<split>`` summary."""
+    runs_root = Path(runs_root)
+    return sorted(
+        directory
+        for directory in runs_root.glob(pattern)
+        if (eval_dir(directory, split) / f"summary_{split}.json").is_file()
+    )
+
+
+def select_runs(
     runs_root: str | Path,
+    names: Sequence[str] | None = None,
     split: str = "test",
     pattern: str = "*",
+) -> list[Path]:
+    """The named runs, or every run matching ``pattern`` when ``names`` is empty."""
+    available = list_runs(runs_root, split=split, pattern=pattern)
+    if not names:
+        if not available:
+            raise FileNotFoundError(
+                f"no run under {runs_root} matching {pattern!r} has an eval_{split} summary; "
+                "did you evaluate the checkpoints? python -m src.evaluate --checkpoint <run>/best.ckpt --split test"
+            )
+        return available
+    by_name = {run.name: run for run in available}
+    missing = [name for name in names if name not in by_name]
+    if missing:
+        raise FileNotFoundError(
+            f"no run named {missing} with an eval_{split} summary under {runs_root}; "
+            f"available: {sorted(by_name)}"
+        )
+    return [by_name[name] for name in names]
+
+
+def runs_overview_markdown(runs_root: str | Path, pattern: str = "*") -> str:
+    """Which runs exist under ``runs_root`` and their focus dice on val / test."""
+    runs_root = Path(runs_root)
+    candidates = sorted(directory for directory in runs_root.glob(pattern) if directory.is_dir())
+    if not candidates:
+        return f"_no run directory matching `{pattern}` under `{runs_root}`_"
+    lines = ["| run | val focus dice | test focus dice |", "| --- | --- | --- |"]
+    stale = False
+    for run in candidates:
+        cells = []
+        for split in ("val", "test"):
+            path = eval_dir(run, split) / f"summary_{split}.json"
+            if not path.is_file():
+                cells.append("-")
+                continue
+            summary = json.loads(path.read_text())
+            stale = stale or is_stale_summary(summary)
+            cells.append(f"{summary['focus_dice']:.4f}{' *' if is_stale_summary(summary) else ''}")
+        lines.append(f"| `{run.name}` | {cells[0]} | {cells[1]} |")
+    if stale:
+        lines += ["", STALE_NOTE]
+    return "\n".join(lines)
+
+
+def compare_runs(
+    runs: Sequence[str | Path],
+    split: str = "test",
     class_names: Sequence[str] = CLASS_NAMES,
 ) -> tuple[str, dict]:
-    """Aggregate ``eval_<split>/summary_<split>.json`` over run directories."""
-    runs_root = Path(runs_root)
-    runs = sorted(
-        directory for directory in runs_root.glob(pattern) if (eval_dir(directory, split) / f"summary_{split}.json").is_file()
-    )
+    """Aggregate ``eval_<split>/summary_<split>.json`` over an explicit list of runs."""
+    runs = [Path(run) for run in runs]
     if not runs:
-        raise FileNotFoundError(f"no run under {runs_root} matching {pattern!r} has an eval_{split} summary")
+        raise ValueError("compare_runs() needs at least one run directory")
 
     summaries = [load_summary(run, split) for run in runs]
     pooled = np.array([[summary["per_class"][name]["dice_dataset"] for name in class_names] for summary in summaries])
     present = np.array([[summary["per_class"][name]["dice"] for name in class_names] for summary in summaries])
     focus = np.array([summary["focus_dice"] for summary in summaries])
-    focus_present = np.array([summary["focus_dice_present"] for summary in summaries])
+    # Summaries from before the metric fix cannot provide this column.
+    focus_present = np.array([summary.get("focus_dice_present", np.nan) for summary in summaries])
     micro = np.array([summary["micro_dice"] for summary in summaries])
 
     lines = [
-        f"**{len(runs)} runs** (`{pattern}`) on split `{split}`",
+        f"**{len(runs)} runs** on split `{split}`: "
+        + ", ".join(f"`{run.name}`" for run in runs),
         "",
         "| run | focus dice (pooled) | focus dice (present) | micro dice | "
         + " | ".join(f"dice {name} (pooled)" for name in class_names)
@@ -261,7 +340,67 @@ def compare_seeds(
         "per_class_present_std": {name: float(present[:, i].std()) for i, name in enumerate(class_names)},
         "focus_classes": [class_names[index] for index in FOCUS_CLASSES],
     }
+    if any(is_stale_summary(summary) for summary in summaries):
+        lines += ["", STALE_NOTE]
+        report["stale_runs"] = [run.name for run, summary in zip(runs, summaries) if is_stale_summary(summary)]
     return "\n".join(lines), report
+
+
+def compare_seeds(
+    runs_root: str | Path,
+    split: str = "test",
+    pattern: str = "*",
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> tuple[str, dict]:
+    """``compare_runs`` over every run under ``runs_root`` matching ``pattern``."""
+    runs = select_runs(runs_root, split=split, pattern=pattern)
+    return compare_runs(runs, split, class_names)
+
+
+def comparison_figure(
+    runs: Sequence[str | Path],
+    split: str = "test",
+    class_names: Sequence[str] = CLASS_NAMES,
+):
+    """Focus dice per run (left) and per-class pooled dice per run (right)."""
+    import matplotlib.pyplot as plt
+
+    runs = [Path(run) for run in runs]
+    summaries = [load_summary(run, split) for run in runs]
+    names = [run.name for run in runs]
+    colors = plt.get_cmap("tab10").colors
+
+    figure, axes = plt.subplots(1, 2, figsize=(13, 4.2))
+
+    positions = np.arange(len(runs))
+    focus = [summary["focus_dice"] for summary in summaries]
+    axes[0].bar(positions, focus, color=[colors[index % 10] for index in range(len(runs))])
+    axes[0].axhline(float(np.mean(focus)), color="black", linestyle="--", linewidth=1, label=f"mean {np.mean(focus):.3f}")
+    axes[0].set_xticks(positions, names, rotation=30, ha="right")
+    axes[0].set_ylabel("dice")
+    axes[0].set_ylim(0, 1.05)
+    axes[0].set_title(f"focus dice (pooled) on `{split}`")
+    axes[0].grid(axis="y", alpha=0.3)
+    axes[0].legend(fontsize=8)
+
+    width = 0.8 / max(len(runs), 1)
+    class_positions = np.arange(len(class_names))
+    for index, (name, summary) in enumerate(zip(names, summaries)):
+        axes[1].bar(
+            class_positions + index * width - 0.4 + width / 2,
+            [summary["per_class"][name_]["dice_dataset"] for name_ in class_names],
+            width=width,
+            label=name,
+            color=colors[index % 10],
+        )
+    axes[1].set_xticks(class_positions, class_names)
+    axes[1].set_ylabel("dice")
+    axes[1].set_ylim(0, 1.05)
+    axes[1].set_title("per-class dice (pooled)")
+    axes[1].grid(axis="y", alpha=0.3)
+    axes[1].legend(fontsize=7)
+    figure.tight_layout()
+    return figure
 
 
 def sample_figure(result: dict, class_names: Sequence[str] = CLASS_NAMES):
@@ -294,17 +433,23 @@ def sample_figure(result: dict, class_names: Sequence[str] = CLASS_NAMES):
 
 
 __all__ = [
+    "compare_runs",
     "compare_seeds",
+    "comparison_figure",
     "confusion_figure",
     "eval_dir",
     "focus_distribution_figure",
+    "is_stale_summary",
+    "list_runs",
     "load_per_sample",
     "load_summary",
     "panel_paths",
     "per_class_figure",
     "per_sample_markdown",
     "predict_sample",
+    "runs_overview_markdown",
     "sample_figure",
+    "select_runs",
     "show_image",
     "summary_markdown",
 ]

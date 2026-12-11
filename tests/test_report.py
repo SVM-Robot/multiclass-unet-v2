@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src import report
+from src import report, summarize_seeds
 from src.config import CLASS_NAMES
 
 
@@ -128,6 +128,92 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report.panel_paths(run, "test"), [])
 
 
+class RunSelectionTests(unittest.TestCase):
+    """The notebook / CLI entry points for choosing which runs to aggregate."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        write_run(self.root / "run_a", focus=0.4)
+        write_run(self.root / "run_b", focus=0.6)
+        (self.root / "not_evaluated").mkdir()
+        write_run(self.root / "valonly", split="val")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_list_runs_skips_directories_without_a_summary(self) -> None:
+        names = [run.name for run in report.list_runs(self.root, split="test", pattern="*")]
+        self.assertEqual(names, ["run_a", "run_b"])  # not_evaluated has nothing, valonly is val
+
+    def test_select_runs_by_name(self) -> None:
+        runs = report.select_runs(self.root, names=["run_b", "run_a"], split="test")
+        self.assertEqual([run.name for run in runs], ["run_b", "run_a"])  # caller's order is kept
+
+    def test_select_runs_without_names_uses_the_pattern(self) -> None:
+        runs = report.select_runs(self.root, names=None, split="test", pattern="run_*")
+        self.assertEqual([run.name for run in runs], ["run_a", "run_b"])
+
+    def test_unknown_name_lists_what_is_available(self) -> None:
+        with self.assertRaises(FileNotFoundError) as context:
+            report.select_runs(self.root, names=["nope"], split="test")
+        message = str(context.exception)
+        self.assertIn("nope", message)
+        self.assertIn("run_a", message)
+
+    def test_empty_selection_explains_what_to_do(self) -> None:
+        with self.assertRaises(FileNotFoundError) as context:
+            report.select_runs(self.root, names=None, split="test", pattern="nothing*")
+        self.assertIn("src.evaluate", str(context.exception))
+
+    def test_runs_overview_marks_splits_that_were_not_evaluated(self) -> None:
+        text = report.runs_overview_markdown(self.root, pattern="*")
+        self.assertIn("`run_a`", text)
+        self.assertIn("`valonly`", text)
+        self.assertIn("| - |", text)  # valonly has no test summary
+        self.assertIn("0.6000", text)
+
+    def test_compare_runs_matches_compare_seeds(self) -> None:
+        runs = report.select_runs(self.root, names=["run_a", "run_b"], split="test")
+        explicit_markdown, explicit_report = report.compare_runs(runs, split="test")
+        glob_markdown, glob_report = report.compare_seeds(self.root, split="test", pattern="run_*")
+        self.assertEqual(explicit_markdown, glob_markdown)
+        self.assertEqual(explicit_report, glob_report)
+
+    def test_compare_runs_rejects_an_empty_list(self) -> None:
+        with self.assertRaises(ValueError):
+            report.compare_runs([], split="test")
+
+
+class SummarizeSeedsCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        write_run(self.root / "run_a", focus=0.4)
+        write_run(self.root / "run_b", focus=0.6)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_named_runs_are_aggregated(self) -> None:
+        output = self.root / "out.json"
+        code = summarize_seeds.main(
+            ["--runs-root", str(self.root), "--run", "run_b", "--split", "test", "--output", str(output)]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(output.read_text())
+        self.assertEqual(payload["runs"], ["run_b"])
+        self.assertAlmostEqual(payload["focus_dice_mean"], 0.6, places=9)
+
+    def test_pattern_is_used_when_no_run_is_named(self) -> None:
+        output = self.root / "out.json"
+        summarize_seeds.main(
+            ["--runs-root", str(self.root), "--pattern", "run_*", "--split", "test", "--output", str(output)]
+        )
+        payload = json.loads(output.read_text())
+        self.assertEqual(payload["runs"], ["run_a", "run_b"])
+
+
 class FigureTests(unittest.TestCase):
     """The notebook figures must render headless."""
 
@@ -160,6 +246,15 @@ class FigureTests(unittest.TestCase):
             target = self.root / f"{name}.png"
             figure.savefig(target)
             self.assertGreater(target.stat().st_size, 1000)
+
+    def test_comparison_figure_renders(self) -> None:
+        write_run(self.root / "run_a", focus=0.4)
+        write_run(self.root / "run_b", focus=0.6)
+        runs = report.select_runs(self.root, split="test")
+        figure = report.comparison_figure(runs, split="test")
+        path = self.root / "comparison.png"
+        figure.savefig(path)
+        self.assertGreater(path.stat().st_size, 1000)
 
     def test_sample_figure_renders(self) -> None:
         target = np.zeros((8, 8), dtype=np.int64)

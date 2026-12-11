@@ -14,7 +14,7 @@
 #SBATCH --job-name=osf_multi1
 #SBATCH --account=NN8106K
 #SBATCH --partition=accel
-#SBATCH --time=01:00:00
+#SBATCH --time=06:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
@@ -41,7 +41,7 @@ ARCH=unetplusplus
 ENCODER=resnet34
 ENCODER_WEIGHTS=imagenet  # 'none' trains from scratch
 CHANNELS=1                # the three stored channels are identical; 1 is enough
-EPOCHS=3
+EPOCHS=60
 BATCH_SIZE=8
 LR=1e-3
 SAVE_PANELS=8

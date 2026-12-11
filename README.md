@@ -149,6 +149,7 @@ sbatch scripts/osf_multi1.sh --epochs 20 --dice-weight 0.5     # extra flags rea
 
 # aggregate the seeds afterwards
 python -m src.summarize_seeds --runs-root runs --pattern 'unetpp_r34_seed*' --split test
+python -m src.summarize_seeds --run unetpp_r34_seed42 --run unetpp_r34_seed1 --split test   # pick runs
 
 # one run interactively
 python -m src.train --data-root /path/to/peru --output-dir runs/dev --encoder resnet18 \
@@ -208,18 +209,33 @@ Per-class image-wise scores therefore average only the images where the class oc
 reported for a class with no ground-truth pixel at all); `tests/test_metrics.py` pins both behaviours,
 and a training batch where a class is missing contributes no value to that class's epoch metric.
 
+Summaries written **before** the metric fix (anything without a `focus_dice_present` key) still carry
+the inflated per-image dice. The run overview marks them with `*` and `compare_runs` names them under
+`stale_runs`; regenerate them with `python -m src.evaluate --checkpoint <run>/best.ckpt --split {val,test}`.
+
 Split statistics when reading numbers: the val split has oil in 13/81 images and look-alike in 28/81,
 the test split oil in 54/338, look-alike in 142/338, ships in 14/338. Rare-class numbers are noisy
 there, which is why selection uses oil + look-alike and runs are repeated over seeds.
 
 ---
 
-## 9. Notebook
+## 9. Notebooks
 
-`notebooks/inspect_results.ipynb` — edit the paths in the first cell (`REPO_ROOT`, `RUN_DIR`,
-`DATA_ROOT`, `CHECKPOINT`), then run. It shows the per-class table, the confusion matrix, per-class
-bars, the worst/best images, the saved panels, live single-sample inference, and the seed comparison.
-It runs on CPU, so clone + download the checkpoint is enough. All logic lives in `src/report.py`.
+| notebook | needs | shows |
+| --- | --- | --- |
+| `notebooks/summarize_seeds.ipynb` | numpy + matplotlib (the light `venv-notebook`), no GPU, no torch | which runs exist, mean ± std over the runs you name, per-run bars, `summary_seeds_<split>.json` |
+| `notebooks/inspect_results.ipynb` | torch + rasterio (the training env, or a local clone with the checkpoint) | per-class table, confusion matrix, per-class bars, worst/best images, saved panels, live single-sample inference |
+
+Both are thin wrappers around `src/report.py`, and each starts with an **EDIT ME** path cell
+(`REPO_ROOT`, `RUNS_ROOT`, `SPLIT`, `PATTERN`, `RUN_NAMES` / `RUN_DIR`, `DATA_ROOT`, `CHECKPOINT`).
+
+The light one is the notebook twin of the CLI, and can also be executed headless:
+
+```bash
+source /cluster/projects/nn8106k/svm/venv-notebook/bin/activate
+jupyter execute notebooks/summarize_seeds.ipynb     # runs it, prints the tables
+python -m src.summarize_seeds --run unetpp_r34_seed42 --run unetpp_r34_seed1 --split test
+```
 
 ---
 

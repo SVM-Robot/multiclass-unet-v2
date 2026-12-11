@@ -25,14 +25,9 @@ import numpy as np
 import torch
 from segmentation_models_pytorch.metrics import get_stats
 
-from src.config import CLASS_NAMES, FOCUS_CLASSES, NUM_CLASSES
+from src.config import CLASS_NAMES, FOCUS_CLASSES, METRIC_NOTE, NUM_CLASSES
 
 EPS = 1e-7
-
-METRIC_NOTE = (
-    "dice/iou/precision/recall are image-wise means over the images that contain the class; "
-    "keys ending in _dataset are pooled over all pixels and images"
-)
 
 
 @torch.no_grad()
@@ -197,7 +192,6 @@ def format_metrics(metrics: dict, class_names: Sequence[str] = CLASS_NAMES, inde
 
 
 __all__ = [
-    "METRIC_NOTE",
     "MetricAccumulator",
     "batch_stats",
     "format_metrics",
