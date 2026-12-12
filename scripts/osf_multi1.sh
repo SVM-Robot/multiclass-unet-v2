@@ -1,6 +1,6 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# Final training + evaluation job for the osf_multiclass1 UNet++ baseline.
+# Final training + evaluation job for the multiclass-unet-v2 UNet++ baseline.
 #
 # One Slurm array task per seed; each task trains one model and evaluates it on
 # the validation and test splits.
@@ -21,13 +21,13 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --mem-per-gpu=32G
 #SBATCH --array=0-2
-#SBATCH --output=/cluster/projects/nn8106k/svm/osf_multiclass1/runs/logs/%x-%A_%a.out
-#SBATCH --error=/cluster/projects/nn8106k/svm/osf_multiclass1/runs/logs/%x-%A_%a.err
+#SBATCH --output=/cluster/projects/nn8106k/svm/segm_multiclass1/runs/logs/%x-%A_%a.out
+#SBATCH --error=/cluster/projects/nn8106k/svm/segm_multiclass1/runs/logs/%x-%A_%a.err
 
 set -euo pipefail
 
 # =============================== EDIT ME ===================================
-REPO_DIR=/cluster/projects/nn8106k/svm/osf_multiclass1
+REPO_DIR=/cluster/projects/nn8106k/svm/segm_multiclass1
 DATA_ROOT=/cluster/projects/nn8106k/svm/data/peru
 OUTPUT_ROOT=${REPO_DIR}/runs
 VENV=/cluster/projects/nn8106k/svm/venv-lite

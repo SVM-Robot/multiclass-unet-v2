@@ -1,4 +1,4 @@
-"""Central configuration for the osf_multiclass1 baseline.
+"""Central configuration for the multiclass UNet++ baseline.
 
 The only hard-coded locations in this repository are the two paths below.
 Edit them (or pass ``--data-root`` / ``--output-dir`` on the command line).
@@ -12,7 +12,7 @@ from pathlib import Path
 # Dataset root: directory that contains ``manifests/``, ``images/``, ``labels_1d/``.
 DATA_ROOT = Path("/cluster/projects/nn8106k/svm/data/peru")
 # Where runs (checkpoints, logs, evaluation outputs) are written.
-OUTPUT_ROOT = Path("/cluster/projects/nn8106k/svm/osf_multiclass1/runs")
+OUTPUT_ROOT = Path("/cluster/projects/nn8106k/svm/segm_multiclass1/runs")
 # ---------------------------------------------------------------------------
 
 MANIFEST_REL = "manifests/patch_manifest.tsv"

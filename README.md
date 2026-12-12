@@ -1,4 +1,4 @@
-# osf_multiclass1 — UNet++ (SMP) baseline on the Peruvian SAR oil-spill benchmark
+# multiclass-unet-v2 — UNet++ (SMP) baseline on the Peruvian SAR oil-spill benchmark
 
 Clean, self-contained baseline for **5-class semantic segmentation** of Sentinel-1 SAR patches
 (`0 sea · 1 oil · 2 lookalike · 3 ship · 4 land`) using
@@ -29,7 +29,7 @@ Command-line flags override the config defaults (`--data-root`, `--output-dir`).
 ## 2. Install
 
 ```bash
-git clone <this repo> && cd osf_multiclass1
+git clone https://github.com/SVM-Robot/multiclass-unet-v2.git && cd multiclass-unet-v2
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
