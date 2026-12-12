@@ -45,7 +45,9 @@ def parse_args(argv=None):
     parser.add_argument("--encoder-weights", type=str, default="imagenet", help="'none' for random init")
     parser.add_argument("--encoder-depth", type=int, default=5)
     parser.add_argument("--decoder-channels", type=int, nargs="*", default=None)
-    parser.add_argument("--decoder-attention", type=str, default=None, help="e.g. 'scf' (UNet++/MAnet only)")
+    parser.add_argument(
+        "--decoder-attention", type=str, default=None, help="'scse'; UNet++/MAnet only (SMP implements no other value)"
+    )
     parser.add_argument(
         "--channels",
         type=int,
