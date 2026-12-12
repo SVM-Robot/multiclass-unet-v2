@@ -295,7 +295,17 @@ def main(argv=None) -> int:
             monitor=None if args.no_validation else monitor,
             mode="max",
             save_top_k=0 if args.no_validation else 1,
-            save_last=True,
+            enable_version_counter=False,
+        ),
+        # `save_last=True` on the callback above only writes a last.ckpt *copy whenever a checkpoint
+        # is saved*, i.e. whenever the monitored metric improves - so last.ckpt silently held the
+        # best epoch, not the final one. This callback has no monitor, which makes Lightning keep
+        # the checkpoint of the last epoch under the fixed name `last.ckpt`.
+        ModelCheckpoint(
+            dirpath=run_dir,
+            filename="last",
+            monitor=None,
+            save_top_k=1,
             enable_version_counter=False,
         ),
         EpochPrinter(),

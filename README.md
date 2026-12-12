@@ -166,6 +166,10 @@ python -m src.train --data-root /path/to/peru --output-dir runs --run-name dev -
 | precision | auto | `bf16-mixed` on GPU, `32-true` on CPU; `--precision 32-true` forces full fp32 |
 | monitor | `val_focus_dice` | pooled dice of oil + look-alike; never ship/land |
 
+`best.ckpt` is the checkpoint of the best monitored epoch, `last.ckpt` that of the final epoch (two
+callbacks; `save_last=True` alone would only have written a copy of the best, since it copies
+whenever a checkpoint is saved).
+
 Outputs per run: `best.ckpt`, `last.ckpt`, `logs/` (CSV, always on), `train_args.json`, and after
 evaluation `eval_val/` + `eval_test/` with `summary_*.json`, `per_sample_*.csv`, `confusion_*.npy`,
 `panels/*.png`. Add `--tensorboard` to also write `tb_logs/` (needs the optional `tensorboard`
