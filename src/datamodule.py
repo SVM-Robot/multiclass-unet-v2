@@ -1,8 +1,7 @@
-"""LightningDataModule over the predefined train/val/test partitions."""
+"""LightningDataModule over the partitions described by a dataset profile."""
 from __future__ import annotations
 
 import random
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -10,8 +9,8 @@ import torch
 from lightning.pytorch import LightningDataModule
 from torch.utils.data import DataLoader
 
-from src.config import DEFAULT_CHANNELS, EXPECTED_SPLIT_SIZES
-from src.data import PeruPatchDataset, Sample, load_split
+from src.config import DEFAULT_CHANNELS, DatasetProfile
+from src.data import PatchDataset, Sample, load_split
 
 SPLITS = ("train", "val", "test")
 
@@ -28,28 +27,33 @@ def seed_worker(worker_id: int) -> None:
     random.seed(seed)
 
 
-class PeruDataModule(LightningDataModule):
+class SegDataModule(LightningDataModule):
+    """Train/val/test loaders for one :class:`DatasetProfile`.
+
+    A partition that has no rows in the manifest does not exist (M4D ships no
+    validation split): :meth:`has_split` reports that, and ``val_dataloader``
+    returns ``None`` so Lightning skips validation entirely.
+    """
+
     def __init__(
         self,
-        data_root: str | Path,
+        profile: DatasetProfile,
         batch_size: int = 8,
         num_workers: int = 8,
         channels: int = DEFAULT_CHANNELS,
         augment: bool = True,
         pin_memory: bool = True,
         seed: int = 42,
-        manifest_rel: str | Path | None = None,
         allow_split_mismatch: bool = False,
     ):
         super().__init__()
-        self.data_root = Path(data_root)
+        self.profile = profile
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.channels = channels
         self.augment = augment
         self.pin_memory = pin_memory
         self.seed = seed
-        self.manifest_rel = manifest_rel
         self.allow_split_mismatch = allow_split_mismatch
         self._samples: dict[str, list[Sample]] = {}
 
@@ -60,12 +64,12 @@ class PeruDataModule(LightningDataModule):
                 self._samples[split] = self._read_split(split)
 
     def _read_split(self, split: str) -> list[Sample]:
-        kwargs = {} if self.manifest_rel is None else {"manifest_rel": self.manifest_rel}
         return load_split(
-            self.data_root,
+            self.profile.data_root,
             split,
-            expected_sizes=None if self.allow_split_mismatch else EXPECTED_SPLIT_SIZES,
-            **kwargs,
+            manifest_rel=self.profile.manifest_rel,
+            expected_sizes=self.profile.split_sizes,
+            allow_split_mismatch=self.allow_split_mismatch,
         )
 
     def samples(self, split: str) -> list[Sample]:
@@ -73,10 +77,21 @@ class PeruDataModule(LightningDataModule):
             self._samples[split] = self._read_split(split)
         return self._samples[split]
 
+    def has_split(self, split: str) -> bool:
+        """True when the manifest defines ``split`` (i.e. it has at least one row)."""
+        return bool(self.samples(split))
+
+    def split_sizes(self) -> dict[str, int]:
+        return {split: len(self.samples(split)) for split in SPLITS}
+
     # -------------------------------------------------------------- loaders
     def _loader(self, split: str, shuffle: bool) -> DataLoader:
-        dataset = PeruPatchDataset(
-            self.samples(split),
+        samples = self.samples(split)
+        if not samples:
+            raise ValueError(f"dataset {self.profile.name!r} has no {split!r} split (see {self.profile.manifest_rel})")
+        dataset = PatchDataset(
+            samples,
+            profile=self.profile,
             channels=self.channels,
             augment=self.augment and split == "train",
         )
@@ -101,8 +116,8 @@ class PeruDataModule(LightningDataModule):
     def train_dataloader(self) -> DataLoader:
         return self._loader("train", shuffle=True)
 
-    def val_dataloader(self) -> DataLoader:
-        return self._loader("val", shuffle=False)
+    def val_dataloader(self) -> Optional[DataLoader]:
+        return self._loader("val", shuffle=False) if self.has_split("val") else None
 
     def test_dataloader(self) -> DataLoader:
         return self._loader("test", shuffle=False)

@@ -3,22 +3,30 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import rasterio
 import torch
+from PIL import Image
 
-from src.config import DATA_ROOT, EXPECTED_SPLIT_SIZES, NORM_MEAN, NORM_STD
+from src.config import get_profile
 from src.data import (
-    PeruPatchDataset,
+    PatchDataset,
     augment_pair,
     channels_are_redundant,
     images_with_class,
     load_mask,
     load_split,
     normalize_image,
+    pad_image,
+    read_band,
+    to_tensor,
 )
+
+PERU = get_profile("peru")
+M4D = get_profile("m4d")
 
 MANIFEST_HEADER = "split\timage_path\tlabel_path\tscene_id\n"
 
@@ -70,18 +78,23 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             load_split(self.root, "train", expected_sizes=None)
 
-    def test_unknown_split_is_rejected(self) -> None:
+    def test_absent_split_versus_incomplete_split(self) -> None:
+        # M4D ships no validation split, so a partition the profile does not declare
+        # is simply empty...
+        self.assertEqual(load_split(self.root, "val", expected_sizes=None), [])
+        # ...but one the profile does declare must be there in full.
         with self.assertRaises(ValueError):
-            load_split(self.root, "nope", expected_sizes=None)
+            load_split(self.root, "val", expected_sizes={"val": 3})
 
 
 class TransformTests(unittest.TestCase):
     def test_normalisation_bounds(self) -> None:
         raw = np.array([[0, 127, 255]], dtype=np.uint8)
-        normalized = normalize_image(raw)
-        self.assertAlmostEqual(float(normalized.min()), (0 / 255 - NORM_MEAN) / NORM_STD, places=6)
-        self.assertAlmostEqual(float(normalized.max()), (255 / 255 - NORM_MEAN) / NORM_STD, places=6)
-        self.assertEqual(normalized.dtype, np.float32)
+        for profile in (PERU, M4D):
+            normalized = normalize_image(raw, profile.norm_mean, profile.norm_std)
+            self.assertAlmostEqual(float(normalized.min()), (0.0 - profile.norm_mean) / profile.norm_std, places=6)
+            self.assertAlmostEqual(float(normalized.max()), (1.0 - profile.norm_mean) / profile.norm_std, places=6)
+            self.assertEqual(normalized.dtype, np.float32)
 
     def test_augmentation_keeps_mask_alignment(self) -> None:
         image = np.arange(25, dtype=np.uint8).reshape(5, 5)
@@ -131,7 +144,7 @@ class DatasetTests(unittest.TestCase):
         manifest = root / "manifests/patch_manifest.tsv"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(MANIFEST_HEADER + "train\timages/a.tif\tlabels_1d/a.png\tscene_a\n")
-        return PeruPatchDataset(load_split(root, "train", expected_sizes=None), channels=channels)
+        return PatchDataset(load_split(root, "train", expected_sizes=None), PERU, channels=channels)
 
     def test_single_channel_patch(self) -> None:
         item = self._dataset(1)[0]
@@ -156,16 +169,75 @@ class DatasetTests(unittest.TestCase):
             load_mask(path)
 
 
-@unittest.skipUnless(DATA_ROOT.is_dir(), f"dataset not available at {DATA_ROOT}")
+class PaddingAndProfileTests(unittest.TestCase):
+    """The M4D path: 1250x650 must be padded to a multiple of 32 and read via Pillow."""
+
+    def test_pad_image_pads_the_border_with_zero(self) -> None:
+        image = np.ones((650, 1250), dtype=np.uint8)
+        padded = pad_image(image, (672, 1280))
+        self.assertEqual(padded.shape, (672, 1280))
+        self.assertTrue((padded[650:, :] == 0).all())
+        self.assertTrue((padded[:, 1250:] == 0).all())
+        self.assertTrue((padded[:650, :1250] == 1).all())
+        self.assertTrue(np.array_equal(pad_image(image, None), image))
+        self.assertTrue(np.array_equal(pad_image(image, (650, 1250)), image))
+
+    def test_pad_image_rejects_a_target_that_is_too_small(self) -> None:
+        with self.assertRaises(ValueError):
+            pad_image(np.zeros((7, 7), dtype=np.uint8), (4, 4))
+
+    def test_to_tensor_follows_the_profile(self) -> None:
+        raw = np.full((650, 1250), 255, dtype=np.uint8)
+        tensor = to_tensor(raw, M4D, channels=1)
+        self.assertEqual(tuple(tensor.shape), (1, 672, 1280))
+        self.assertEqual(tensor.dtype, torch.float32)
+        self.assertAlmostEqual(float(tensor[0, 0, 0]), (1.0 - M4D.norm_mean) / M4D.norm_std, places=5)
+        # The padded border holds the value of a raw zero intensity.
+        self.assertAlmostEqual(float(tensor[0, -1, -1]), (0.0 - M4D.norm_mean) / M4D.norm_std, places=5)
+        # The peru profile pads nothing.
+        self.assertEqual(tuple(to_tensor(raw[:512, :512], PERU, channels=3).shape), (3, 512, 512))
+
+    def test_jpeg_patches_are_read_and_padded(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        image = np.full((60, 100), 200, dtype=np.uint8)
+        image[:10, :10] = 0
+        path = root / "images/a.jpg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(image).save(path, quality=95)
+        mask = np.zeros((1, 60, 100), dtype=np.uint8)
+        mask[0, 10:20, 10:20] = 1
+        write_raster(root / "labels_1d/a.png", mask)
+        manifest = root / "manifests/m4d_patch_manifest.tsv"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(MANIFEST_HEADER + "train\timages/a.jpg\tlabels_1d/a.png\tscene_a\n")
+
+        band = read_band(path)
+        self.assertEqual(band.shape, (60, 100))
+        self.assertEqual(band.dtype, np.uint8)
+        self.assertTrue(channels_are_redundant([path]))
+        # JPEG is lossy, so only "close to the original" can be asserted.
+        self.assertLess(float(np.abs(band.astype(int) - image.astype(int)).mean()), 5.0)
+
+        profile = replace(M4D, pad_to=(64, 128))
+        samples = load_split(root, "train", "manifests/m4d_patch_manifest.tsv")
+        item = PatchDataset(samples, profile, channels=1)[0]
+        self.assertEqual(tuple(item["image"].shape), (1, 64, 128))
+        self.assertEqual(tuple(item["mask"].shape), (64, 128))
+        self.assertEqual(tuple(int(value) for value in item["valid_hw"]), (60, 100))
+
+
+@unittest.skipUnless(PERU.data_root.is_dir(), f"dataset not available at {PERU.data_root}")
 class RealDatasetTests(unittest.TestCase):
     """Checks that need the actual dataset (skipped when it is absent)."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.samples = {split: load_split(DATA_ROOT, split) for split in ("train", "val", "test")}
+        cls.samples = {split: load_split(PERU.data_root, split) for split in ("train", "val", "test")}
 
     def test_predefined_split_sizes(self) -> None:
-        for split, expected in EXPECTED_SPLIT_SIZES.items():
+        for split, expected in PERU.split_sizes.items():
             self.assertEqual(len(self.samples[split]), expected)
 
     def test_stored_channels_are_identical(self) -> None:

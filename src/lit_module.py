@@ -8,7 +8,7 @@ from lightning.pytorch import LightningModule
 
 from src.config import CLASS_NAMES, FOCUS_CLASSES, NUM_CLASSES
 from src.losses import ComboLoss
-from src.metrics import batch_stats, scores_from_stats
+from src.metrics import batch_stats, scores_from_stats, valid_crop
 from src.model import build_model
 
 
@@ -134,7 +134,8 @@ class SegLitModule(LightningModule):
     # ------------------------------------------------------------------ steps
     def training_step(self, batch, batch_idx):
         logits = self(batch["image"])
-        target = batch["mask"]
+        # The padded border is not part of the scene (src.metrics.valid_crop).
+        logits, target = valid_crop(logits, batch["mask"], batch.get("valid_hw"))
         total, parts = self.criterion(logits, target)
         self.log("train_loss", total, on_step=False, on_epoch=True, prog_bar=True)
         self.log("train_seg", parts["seg"], on_step=False, on_epoch=True)
@@ -144,7 +145,7 @@ class SegLitModule(LightningModule):
 
     def validation_step(self, batch, batch_idx):
         logits = self(batch["image"])
-        target = batch["mask"]
+        logits, target = valid_crop(logits, batch["mask"], batch.get("valid_hw"))
         total, _ = self.criterion(logits, target)
         self.log("val_loss", total, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True)
         self._log_scores("val", self._scores(logits, target), prog_bar=True)
@@ -152,7 +153,7 @@ class SegLitModule(LightningModule):
 
     def test_step(self, batch, batch_idx):
         logits = self(batch["image"])
-        target = batch["mask"]
+        logits, target = valid_crop(logits, batch["mask"], batch.get("valid_hw"))
         total, _ = self.criterion(logits, target)
         self.log("test_loss", total, on_step=False, on_epoch=True, sync_dist=True)
         self._log_scores("test", self._scores(logits, target))

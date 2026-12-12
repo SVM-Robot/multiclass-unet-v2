@@ -38,6 +38,28 @@ def batch_stats(logits: torch.Tensor, target: torch.Tensor, num_classes: int = N
     return get_stats(prediction, target, mode="multiclass", num_classes=num_classes)
 
 
+def valid_crop(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    valid_hw: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Crop a padded batch back to the real image size, or pass it through.
+
+    Images are zero-padded to a multiple of 32 so that a batch is rectangular
+    (M4D ships 1250x650, which no depth-5 UNet++ accepts). The border is not part
+    of the scene and must never reach the loss or a metric, so every consumer
+    crops with the ``valid_hw`` the dataset reports. ``None`` = not padded.
+    """
+    if valid_hw is None:
+        return logits, target
+    height, width = (int(value) for value in valid_hw[0])
+    if (height, width) == tuple(logits.shape[-2:]):
+        return logits, target
+    if height <= 0 or width <= 0 or height > logits.shape[-2] or width > logits.shape[-1]:
+        raise ValueError(f"valid_hw {(height, width)} is outside the tensor shape {tuple(logits.shape[-2:])}")
+    return logits[..., :height, :width], target[..., :height, :width]
+
+
 def _scores(tp, fp, fn, tn, eps: float = EPS):
     dice = (2 * tp + eps) / (2 * tp + fp + fn + eps)
     iou = (tp + eps) / (tp + fp + fn + eps)
@@ -115,6 +137,7 @@ def scores_from_stats(
     focus_names = [class_names[index] for index in focus_classes]
     with_pixels = [per_class[name] for name in focus_names if per_class[name]["pixels"] > 0]
     with_images = [per_class[name] for name in focus_names if per_class[name]["images_present"] > 0]
+    scored = [per_class[name] for name in class_names if per_class[name]["pixels"] > 0]
 
     return {
         "per_class": per_class,
@@ -129,6 +152,9 @@ def scores_from_stats(
         else 0.0,
         "macro_dice": float(np.mean([per_class[name]["dice_dataset"] for name in class_names])),
         "macro_dice_present": float(np.mean([per_class[name]["dice"] for name in class_names])),
+        # Mean IoU over the classes present in the data: the headline number of the
+        # M4D literature (Krestenitis et al. report 65.06 % mIoU on its test split).
+        "miou": float(np.mean([entry["iou_dataset"] for entry in scored])) if scored else 0.0,
         "micro_dice": float(micro["dice"]),
         "micro_iou": float(micro["iou"]),
         "num_images": int(tp.shape[0]),
@@ -185,6 +211,7 @@ def format_metrics(metrics: dict, class_names: Sequence[str] = CLASS_NAMES, inde
     lines.append(
         f"{indent}SUMMARY: focus_dice={metrics['focus_dice']:.4f} [present-only "
         f"{metrics['focus_dice_present']:.4f}] macro_dice={metrics['macro_dice']:.4f} "
+        f"miou={metrics['miou']:.4f} "
         f"micro_dice={metrics['micro_dice']:.4f} micro_iou={metrics['micro_iou']:.4f} "
         f"(n={metrics['num_images']})"
     )
@@ -198,4 +225,5 @@ __all__ = [
     "per_image_scores",
     "pixel_confusion",
     "scores_from_stats",
+    "valid_crop",
 ]

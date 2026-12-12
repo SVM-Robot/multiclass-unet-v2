@@ -159,6 +159,7 @@ python -m src.train --data-root /path/to/peru --output-dir runs --run-name dev -
 
 | knob | default | notes |
 | --- | --- | --- |
+| dataset | `peru` | `--dataset m4d` switches the whole profile: data root, manifest, normalisation, padding, expected split sizes |
 | epochs | 60 | `scripts/osf_multi1.sh` sets `PATIENCE=0`: with 13 oil / 28 look-alike val images `val_focus_dice` swings by ±0.5 per epoch, so patience 10 stops a seed at a noise peak; `--patience 25` re-enables the brake |
 | batch size | 8 | 512² patches |
 | optimiser | Adam, lr 1e-3 | `--optimizer adamw --weight-decay 1e-5` is the alternative |
@@ -174,6 +175,32 @@ Outputs per run: `best.ckpt`, `last.ckpt`, `logs/` (CSV, always on), `train_args
 evaluation `eval_val/` + `eval_test/` with `summary_*.json`, `per_sample_*.csv`, `confusion_*.npy`,
 `panels/*.png`. Add `--tensorboard` to also write `tb_logs/` (needs the optional `tensorboard`
 package; the prepared venv does not ship it).
+
+### M4D (full resolution, no validation split)
+
+```bash
+sbatch scripts/m4d_multi1.sh          # 3 seeds x 60 epochs + evaluation on the official test split
+```
+
+M4D patches are 1250x650, which no depth-5 UNet++ accepts, so the dataset zero-pads them to
+**672x1280** and every consumer crops them back to the real size before the loss and the metrics
+(`src.metrics.valid_crop`; a test asserts that a confidently wrong border cannot move any score).
+The release has fewer images than peru but 3.3x more pixels per image: 1002 train images at batch 8
+is 126 steps per epoch, needing 13.5 GiB of activations in bf16 (6.8 GiB at batch 4, measured).
+
+| | peru | m4d |
+| --- | --- | --- |
+| patches (train/val/test) | 1594 / 81 / 338 | 1002 / - / 110 |
+| image size | 512x512 | 1250x650, padded to 672x1280 |
+| normalisation | `(x/255 - 0.4854) / 0.1782` | `(x/255 - 0.5111) / 0.2419` (measured on its train split) |
+| files | TIFF + PNG masks | JPEG + PNG masks (Pillow decodes the JPEG) |
+| validation | yes | none - validation, `best.ckpt` and early stopping switch themselves off |
+
+With no val split there is nothing to select on, so each seed trains its fixed 60 epochs and
+`last.ckpt` (the final epoch) is what gets evaluated. Class names, ids and order are identical to
+peru; `--class-weights invfreq` is recomputed from the M4D train split and cached under its own name
+(`runs/_cache/train_class_pixels_m4d_5c.npy`). Summaries now report `miou`, the headline number of
+the M4D literature. For the notebooks, pass `dataset="m4d"` to `report.predict_sample`.
 
 Verification shortcut (unit tests + one tiny epoch + evaluation, GPU node):
 

@@ -195,27 +195,41 @@ def show_image(path: str | Path):
     return plt.imread(path)
 
 
-def predict_sample(module, data_root: str | Path, split: str, index: int, device: str = "cpu") -> dict:
-    """Run a single dataset sample through a loaded module (needs torch)."""
+def predict_sample(
+    module,
+    data_root: str | Path,
+    split: str,
+    index: int,
+    device: str = "cpu",
+    dataset: str | None = None,
+) -> dict:
+    """Run a single dataset sample through a loaded module (needs torch).
+
+    ``dataset`` selects the profile whose normalisation and padding are applied;
+    ``None`` means the default (peru).
+    """
     import torch
+    from dataclasses import replace
 
-    from src.data import load_mask, normalize_image, read_band
-    from src.datamodule import PeruDataModule
+    from src.config import get_profile
+    from src.data import load_mask, read_band, to_tensor
+    from src.datamodule import SegDataModule
+    from src.metrics import batch_stats, scores_from_stats
 
+    profile = replace(get_profile(dataset), data_root=Path(data_root))
     channels = int(module.hparams.in_channels)
-    datamodule = PeruDataModule(
-        data_root=data_root, batch_size=1, num_workers=0, channels=channels, augment=False, pin_memory=False
+    datamodule = SegDataModule(
+        profile=profile, batch_size=1, num_workers=0, channels=channels, augment=False, pin_memory=False
     )
     sample = datamodule.samples(split)[index]
     raw = read_band(sample.image_path)
     target = load_mask(sample.label_path)
-    tensor = torch.from_numpy(np.repeat(normalize_image(raw)[None], channels, axis=0))[None]
+    tensor = to_tensor(raw, profile, channels)[None]
     with torch.no_grad():
         logits = module.to(device)(tensor.to(device)).float().cpu()
+    # Drop the padding: it is not part of the image and must not be shown or scored.
+    logits = logits[..., : raw.shape[0], : raw.shape[1]]
     prediction = logits[0].argmax(0).numpy().astype(np.int64)
-
-    from src.metrics import batch_stats, scores_from_stats
-
     metrics = scores_from_stats(*batch_stats(logits, torch.from_numpy(target)[None]))
     return {
         "sample_id": sample.sample_id,

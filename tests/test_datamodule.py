@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from src.config import NORM_MEAN, NORM_STD
-from src.datamodule import PeruDataModule
+from src.config import get_profile
+from src.datamodule import SegDataModule
 from tests.test_data import MANIFEST_HEADER, write_raster
+
+PERU = get_profile("peru")
 
 
 def build_root(directory: Path) -> Path:
@@ -35,8 +38,8 @@ class DataModuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = build_root(Path(self._tmp.name))
-        self.module = PeruDataModule(
-            data_root=self.root,
+        self.module = SegDataModule(
+            profile=replace(PERU, data_root=self.root),
             batch_size=2,
             num_workers=0,
             channels=1,
@@ -69,7 +72,7 @@ class DataModuleTests(unittest.TestCase):
         item = self.module.samples("val")[0]
         original = read_band(item.image_path)
         val_batch = next(iter(self.module.val_dataloader()))
-        expected = (original.astype(np.float32) / 255.0 - NORM_MEAN) / NORM_STD
+        expected = (original.astype(np.float32) / 255.0 - PERU.norm_mean) / PERU.norm_std
         np.testing.assert_allclose(val_batch["image"][0, 0].numpy(), expected, rtol=1e-5, atol=1e-6)
 
     def test_train_augmentation_follows_the_global_rng(self) -> None:
@@ -95,8 +98,8 @@ class DataModuleTests(unittest.TestCase):
         self.assertNotAlmostEqual(first, float(np.random.random()))
 
     def test_three_channel_option(self) -> None:
-        module = PeruDataModule(
-            data_root=self.root,
+        module = SegDataModule(
+            profile=replace(PERU, data_root=self.root),
             batch_size=1,
             num_workers=0,
             channels=3,
@@ -108,7 +111,31 @@ class DataModuleTests(unittest.TestCase):
 
     def test_split_mismatch_guard(self) -> None:
         with self.assertRaises(ValueError):
-            PeruDataModule(data_root=self.root, num_workers=0).setup()
+            SegDataModule(profile=replace(PERU, data_root=self.root), num_workers=0).setup()
+
+    def test_absent_val_split_disables_validation(self) -> None:
+        """A manifest with only train+test (M4D) has no validation to run."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        rng = np.random.default_rng(1)
+        for name in ("a", "d"):
+            write_raster(root / f"images/{name}.tif", rng.integers(0, 255, (3, 32, 32), dtype=np.uint8))
+            write_raster(root / f"labels_1d/{name}.png", np.zeros((1, 32, 32), dtype=np.uint8))
+        manifest = root / "manifests/patch_manifest.tsv"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(
+            MANIFEST_HEADER
+            + "train\timages/a.tif\tlabels_1d/a.png\tscene_a\n"
+            + "test\timages/d.tif\tlabels_1d/d.png\tscene_d\n"
+        )
+        module = SegDataModule(profile=replace(PERU, data_root=root), num_workers=0, allow_split_mismatch=True)
+        module.setup()
+        self.assertFalse(module.has_split("val"))
+        self.assertIsNone(module.val_dataloader())
+        self.assertEqual(module.split_sizes(), {"train": 1, "val": 0, "test": 1})
+        with self.assertRaises(ValueError):
+            module.loader("val")
 
 
 if __name__ == "__main__":

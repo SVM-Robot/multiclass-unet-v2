@@ -13,6 +13,7 @@ from src.metrics import (
     format_metrics,
     pixel_confusion,
     scores_from_stats,
+    valid_crop,
 )
 
 
@@ -148,6 +149,62 @@ class StatsTests(unittest.TestCase):
         for name in CLASS_NAMES:
             self.assertIn(name, text)
         self.assertIn("focus_dice", text)
+        self.assertIn("miou", text)
+
+    def test_miou_is_the_mean_pooled_iou_of_the_present_classes(self) -> None:
+        target = torch.zeros(1, 4, 4, dtype=torch.long)
+        target[0, 0, 0] = 1
+        metrics = scores_from_stats(*batch_stats(one_hot_logits(target), target))
+        expected = np.mean(
+            [
+                metrics["per_class"][name]["iou_dataset"]
+                for name in CLASS_NAMES
+                if metrics["per_class"][name]["pixels"] > 0
+            ]
+        )
+        self.assertAlmostEqual(metrics["miou"], float(expected), places=9)
+
+
+class ValidCropTests(unittest.TestCase):
+    """Padding is a batching detail; it must never reach a metric."""
+
+    def test_crop_removes_the_padding(self) -> None:
+        logits = torch.zeros(2, 5, 8, 8)
+        target = torch.zeros(2, 8, 8, dtype=torch.long)
+        cropped_logits, cropped_target = valid_crop(logits, target, torch.tensor([[6, 7], [6, 7]]))
+        self.assertEqual(tuple(cropped_logits.shape), (2, 5, 6, 7))
+        self.assertEqual(tuple(cropped_target.shape), (2, 6, 7))
+
+    def test_padding_cannot_change_a_score(self) -> None:
+        target = torch.zeros(1, 6, 7, dtype=torch.long)
+        target[0, :2, :2] = 1
+        logits = one_hot_logits(target)
+        padded_logits = torch.zeros(1, 5, 8, 8)
+        padded_logits[..., :6, :7] = logits
+        padded_logits[..., 6:, :] = 3.0  # confidently wrong on the border
+        padded_logits[..., :, 7:] = 3.0
+        padded_target = torch.zeros(1, 8, 8, dtype=torch.long)
+        padded_target[..., :6, :7] = target
+
+        clean = scores_from_stats(*batch_stats(logits, target))
+        cropped = scores_from_stats(*batch_stats(*valid_crop(padded_logits, padded_target, torch.tensor([[6, 7]]))))
+        for key in ("focus_dice", "miou", "micro_dice", "macro_dice", "focus_dice_present"):
+            self.assertAlmostEqual(cropped[key], clean[key], places=9)
+        self.assertAlmostEqual(
+            cropped["per_class"]["oil"]["dice_dataset"], clean["per_class"]["oil"]["dice_dataset"], places=9
+        )
+
+    def test_a_missing_or_full_size_valid_hw_is_a_no_op(self) -> None:
+        logits = torch.zeros(1, 5, 8, 8)
+        target = torch.zeros(1, 8, 8, dtype=torch.long)
+        for valid_hw in (None, torch.tensor([[8, 8]])):
+            cropped_logits, cropped_target = valid_crop(logits, target, valid_hw)
+            self.assertIs(cropped_logits, logits)
+            self.assertIs(cropped_target, target)
+
+    def test_valid_hw_outside_the_tensor_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            valid_crop(torch.zeros(1, 5, 8, 8), torch.zeros(1, 8, 8, dtype=torch.long), torch.tensor([[9, 8]]))
 
 
 if __name__ == "__main__":

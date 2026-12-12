@@ -1,13 +1,15 @@
-"""Dataset access for the Peruvian coastal Sentinel-1 oil-spill benchmark.
+"""Dataset access for the oil-spill benchmarks (``peru`` and ``m4d``).
 
-The dataset lives on disk as
+On disk both datasets are laid out the same way:
 
-    <root>/images/<scene_patch>.tif         512x512 uint8, 3 identical VV channels
-    <root>/labels_1d/<scene>_mask1d_<n>.png 512x512 uint8, class ids 0..4
-    <root>/manifests/patch_manifest.tsv     authoritative image/mask pairing + split
+    <root>/images/<id>.tif|.jpg         8-bit patches, VV replicated in 3 channels
+    <root>/labels_1d/<id>.png           class ids 0..4
+    <root>/manifests/*.tsv              authoritative image/mask pairing + split
 
 Splits are never re-derived here: they are read from the manifest so the
-incident-separated benchmark partitions stay intact.
+benchmark partitions (incident-separated for peru) stay intact. Everything that
+differs between the datasets - normalisation constants, padding target, expected
+split sizes - comes from a :class:`src.config.DatasetProfile`.
 """
 from __future__ import annotations
 
@@ -20,21 +22,17 @@ from typing import Iterable, Sequence
 import numpy as np
 import rasterio
 import torch
+from PIL import Image
 from rasterio.errors import NotGeoreferencedWarning
 from torch.utils.data import Dataset
 
-from src.config import (
-    CLASS_NAMES,
-    EXPECTED_SPLIT_SIZES,
-    MANIFEST_REL,
-    NORM_MEAN,
-    NORM_STD,
-    NUM_CLASSES,
-)
+from src.config import CLASS_NAMES, DEFAULT_CHANNELS, NUM_CLASSES, DatasetProfile
 
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
 
 REQUIRED_MANIFEST_COLUMNS = ("split", "image_path", "label_path")
+#: Formats Pillow decodes more reliably than the GDAL build behind rasterio (M4D ships JPEG).
+JPEG_SUFFIXES = (".jpg", ".jpeg")
 
 
 @dataclass(frozen=True)
@@ -58,10 +56,16 @@ class Sample:
 def load_split(
     data_root: str | Path,
     split: str,
-    manifest_rel: str | Path = MANIFEST_REL,
-    expected_sizes: dict[str, int] | None = EXPECTED_SPLIT_SIZES,
+    manifest_rel: str | Path = "manifests/patch_manifest.tsv",
+    expected_sizes: dict[str, int] | None = None,
+    allow_split_mismatch: bool = False,
 ) -> list[Sample]:
-    """Return the manifest rows of ``split`` with absolute image/mask paths."""
+    """Return the manifest rows of ``split`` with absolute image/mask paths.
+
+    A split with no rows at all yields ``[]`` - M4D ships no validation split, so
+    callers probe for one. A split that has rows is checked against
+    ``expected_sizes`` unless ``allow_split_mismatch`` is set.
+    """
     root = Path(data_root)
     manifest = root / manifest_rel
     if not manifest.is_file():
@@ -88,39 +92,79 @@ def load_split(
                 )
             )
 
+    expected = None if allow_split_mismatch else (expected_sizes or {}).get(split)
     if not samples:
-        raise ValueError(f"No samples for split {split!r} in {manifest}")
+        # A partition the dataset does not declare is simply absent (M4D has no val);
+        # a partition it does declare must be complete, even when it is empty.
+        if expected is None:
+            return []
+        raise ValueError(f"No samples for split {split!r} in {manifest} (expected {expected})")
 
     absent = [str(path) for sample in samples for path in (sample.image_path, sample.label_path) if not path.is_file()]
     if absent:
         raise FileNotFoundError(f"{len(absent)} files referenced by {manifest} are missing, e.g. {absent[:3]}")
 
-    if expected_sizes is not None and split in expected_sizes:
-        expected = expected_sizes[split]
-        if len(samples) != expected:
-            raise ValueError(
-                f"Split {split!r} has {len(samples)} samples but the predefined benchmark has {expected}. "
-                "Pass --allow-split-mismatch if you intentionally point at another dataset version."
-            )
+    if expected is not None and len(samples) != expected:
+        raise ValueError(
+            f"Split {split!r} has {len(samples)} samples but the predefined benchmark has {expected}. "
+            "Pass --allow-split-mismatch if you intentionally point at another dataset version."
+        )
     return samples
 
 
 def read_band(path: str | Path) -> np.ndarray:
-    """Read the first raster band as ``(H, W) uint8``."""
+    """Read the first band as ``(H, W) uint8`` (Pillow for JPEG, GDAL otherwise)."""
+    path = Path(path)
+    if path.suffix.lower() in JPEG_SUFFIXES:
+        with Image.open(path) as image:
+            return np.asarray(image.convert("L"), dtype=np.uint8)
     with rasterio.open(path) as src:
-        band = src.read(1)
-    return band
+        return src.read(1)
 
 
 def read_bands(path: str | Path) -> np.ndarray:
     """Read every band as ``(C, H, W) uint8`` (used to verify channel redundancy)."""
+    path = Path(path)
+    if path.suffix.lower() in JPEG_SUFFIXES:
+        with Image.open(path) as image:
+            return np.asarray(image.convert("RGB"), dtype=np.uint8).transpose(2, 0, 1)
     with rasterio.open(path) as src:
         return src.read()
 
 
-def normalize_image(image: np.ndarray) -> np.ndarray:
-    """Apply the normalisation documented in the dataset ``info.md``."""
-    return (image.astype(np.float32) / 255.0 - NORM_MEAN) / NORM_STD
+def normalize_image(image: np.ndarray, mean: float, std: float) -> np.ndarray:
+    """``(x / 255 - mean) / std`` with the constants of the dataset profile."""
+    return (image.astype(np.float32) / 255.0 - mean) / std
+
+
+def pad_image(image: np.ndarray, pad_to: tuple[int, int] | None) -> np.ndarray:
+    """Zero-pad ``(H, W[, C])`` to ``pad_to`` (bottom/right); no-op when it fits."""
+    if pad_to is None:
+        return image
+    height, width = pad_to
+    if image.shape[0] > height or image.shape[1] > width:
+        raise ValueError(f"image {image.shape[:2]} does not fit the padding target {pad_to}")
+    if image.shape[:2] == (height, width):
+        return image
+    out = np.zeros((height, width) + image.shape[2:], dtype=image.dtype)
+    out[: image.shape[0], : image.shape[1]] = image
+    return out
+
+
+def to_tensor(
+    image: np.ndarray,
+    profile: DatasetProfile,
+    channels: int = DEFAULT_CHANNELS,
+) -> torch.Tensor:
+    """Normalise, pad to ``profile.pad_to`` and replicate to ``(channels, H, W)``.
+
+    Padding happens after normalisation, i.e. the border holds the value of a raw
+    zero (the darkest reachable intensity); :func:`src.metrics.valid_crop` removes
+    it again before anything is scored.
+    """
+    padded = pad_image(normalize_image(image, profile.norm_mean, profile.norm_std), profile.pad_to)
+    stacked = np.repeat(padded[None], channels, axis=0)
+    return torch.from_numpy(np.ascontiguousarray(stacked))
 
 
 def load_mask(path: str | Path) -> np.ndarray:
@@ -130,11 +174,6 @@ def load_mask(path: str | Path) -> np.ndarray:
     if mask.min() < 0 or mask.max() >= NUM_CLASSES:
         raise ValueError(f"{path}: mask values must be in [0, {NUM_CLASSES - 1}], got {mask.min()}..{mask.max()}")
     return mask
-
-
-def denormalize_image(image: np.ndarray) -> np.ndarray:
-    """Inverse of :func:`normalize_image`, returned as ``float`` in ``[0, 1]`` for display."""
-    return np.clip(image * NORM_STD + NORM_MEAN, 0.0, 1.0)
 
 
 def channels_are_redundant(paths: Sequence[str | Path]) -> bool:
@@ -184,18 +223,25 @@ def augment_pair(
     return np.ascontiguousarray(image), np.ascontiguousarray(mask)
 
 
-class PeruPatchDataset(Dataset):
-    """512x512 patches with ``(channels, H, W) float32`` images and ``(H, W) int64`` masks."""
+class PatchDataset(Dataset):
+    """Patches with ``(channels, H, W) float32`` images and ``(H, W) int64`` masks.
+
+    Images are padded to ``profile.pad_to`` so a batch is rectangular; the returned
+    ``valid_hw`` is the size before padding, which the training/evaluation steps use
+    to crop the model output back to the real image (see ``src.metrics.valid_crop``).
+    """
 
     def __init__(
         self,
         samples: Sequence[Sample],
-        channels: int = 1,
+        profile: DatasetProfile,
+        channels: int = DEFAULT_CHANNELS,
         augment: bool = False,
     ):
         if channels < 1:
             raise ValueError(f"channels must be >= 1, got {channels}")
         self.samples = list(samples)
+        self.profile = profile
         self.channels = channels
         self.augment = augment
 
@@ -210,12 +256,11 @@ class PeruPatchDataset(Dataset):
         if self.augment:
             image, mask = augment_pair(image, mask)
 
-        normalized = normalize_image(image)
-        stacked = np.repeat(normalized[None], self.channels, axis=0)
-
+        height, width = image.shape
         return {
-            "image": torch.from_numpy(np.ascontiguousarray(stacked)),
-            "mask": torch.from_numpy(np.ascontiguousarray(mask)),
+            "image": to_tensor(image, self.profile, self.channels),
+            "mask": torch.from_numpy(np.ascontiguousarray(pad_image(mask, self.profile.pad_to))),
+            "valid_hw": torch.tensor([height, width], dtype=torch.int64),
             "index": index,
         }
 
@@ -240,15 +285,16 @@ def images_with_class(samples: Iterable[Sample], num_classes: int = NUM_CLASSES)
 __all__ = [
     "CLASS_NAMES",
     "Sample",
-    "PeruPatchDataset",
+    "PatchDataset",
     "augment_pair",
     "channels_are_redundant",
     "class_pixel_counts",
-    "denormalize_image",
     "images_with_class",
     "load_mask",
     "load_split",
     "normalize_image",
+    "pad_image",
     "read_band",
     "read_bands",
+    "to_tensor",
 ]

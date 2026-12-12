@@ -36,6 +36,7 @@ MODULES=(NRIS/GPU Python/3.12.3-GCCcore-13.3.0 PyTorch/2.10.0)
 
 SEEDS=(42 1 2)            # must match --array=0-$(( ${#SEEDS[@]} - 1 ))
 
+DATASET=peru
 RUN_NAME=unetpp_r34
 ARCH=unetplusplus
 ENCODER=resnet34
@@ -79,6 +80,7 @@ echo "host=$(hostname) arch=$(uname -m) seed=${SEED} run_dir=${RUN_DIR}"
 python -c "import torch, segmentation_models_pytorch as smp; print('torch', torch.__version__, 'smp', smp.__version__, 'cuda', torch.cuda.is_available())"
 
 python -u -m src.train \
+    --dataset "${DATASET}" \
     --data-root "${DATA_ROOT}" \
     --output-dir "${OUTPUT_ROOT}" \
     --run-name "${RUN_NAME}_seed${SEED}" \
@@ -95,6 +97,7 @@ python -u -m src.train \
 
 for SPLIT in val test; do
     python -u -m src.evaluate \
+        --dataset "${DATASET}" \
         --checkpoint "${RUN_DIR}/best.ckpt" \
         --data-root "${DATA_ROOT}" \
         --split "${SPLIT}" \

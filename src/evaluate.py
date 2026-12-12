@@ -17,23 +17,25 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from src.config import CLASS_NAMES, DATA_ROOT, FOCUS_CLASSES
-from src.data import read_band
-from src.datamodule import PeruDataModule
+from src.config import CLASS_NAMES, DEFAULT_PROFILE, FOCUS_CLASSES, PROFILES, get_profile
+from src.data import read_band, to_tensor
+from src.datamodule import SegDataModule
 from src.lit_module import load_trained_module
-from src.metrics import MetricAccumulator, batch_stats, per_image_scores, pixel_confusion
+from src.metrics import MetricAccumulator, batch_stats, per_image_scores, pixel_confusion, valid_crop
 from src.visualize import save_prediction_panel
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    parser.add_argument("--dataset", choices=sorted(PROFILES), default=DEFAULT_PROFILE)
+    parser.add_argument("--data-root", type=Path, default=None, help="default: the root of --dataset")
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--output-dir", type=Path, default=None, help="default: <checkpoint dir>/eval_<split>")
     parser.add_argument("--batch-size", type=int, default=8)
@@ -75,8 +77,13 @@ def main(argv=None) -> int:
     if checkpoint.get("epoch") is not None:
         print(f"checkpoint_epoch={checkpoint['epoch']} step={checkpoint.get('global_step')}", flush=True)
 
-    datamodule = PeruDataModule(
-        data_root=args.data_root,
+    profile = get_profile(args.dataset)
+    if args.data_root is not None:
+        profile = replace(profile, data_root=Path(args.data_root))
+    print(f"dataset={profile.name} data_root={profile.data_root} pad_to={profile.pad_to}", flush=True)
+
+    datamodule = SegDataModule(
+        profile=profile,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         channels=channels,
@@ -85,6 +92,8 @@ def main(argv=None) -> int:
         seed=0,
         allow_split_mismatch=args.allow_split_mismatch,
     )
+    if not datamodule.has_split(args.split):
+        raise SystemExit(f"dataset {profile.name!r} has no {args.split!r} split ({profile.manifest_rel})")
     samples = datamodule.samples(args.split)
     limit = len(samples) if args.max_samples < 0 else min(args.max_samples, len(samples))
 
@@ -100,6 +109,8 @@ def main(argv=None) -> int:
         images, targets = batch["image"], batch["mask"]
         indices = [int(i) for i in batch["index"]]
         logits = predict(module, images, device)
+        # Never score the padding that makes the batch rectangular.
+        logits, targets = valid_crop(logits, targets, batch.get("valid_hw"))
         accumulator.update(logits, targets)
         confusion += pixel_confusion(logits, targets, num_classes)
 
@@ -164,14 +175,14 @@ def main(argv=None) -> int:
     print(format_metrics(summary, class_names), flush=True)
 
     if args.save_panels > 0 and rows:
-        write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels)
+        write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels, profile)
 
     print(f"output_dir={output_dir}", flush=True)
     return 0
 
 
 @torch.no_grad()
-def write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels) -> None:
+def write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels, profile) -> None:
     """Panel for the worst focus-dice images plus a random subset of the rest."""
     # Images without an oil/look-alike pixel have no focus score to speak of.
     rankable = [row for row in rows if row["gt_focus_px"] > 0] or rows
@@ -185,7 +196,7 @@ def write_panels(module, samples, rows, args, device, output_dir, num_classes, c
         picks = rng.choice(len(remaining), size=extra, replace=False)
         chosen.update(remaining[int(i)]["index"] for i in picks)
 
-    from src.data import load_mask, normalize_image
+    from src.data import load_mask
 
     panel_dir = output_dir / "panels"
     by_index = {row["index"]: row for row in rows}
@@ -193,8 +204,10 @@ def write_panels(module, samples, rows, args, device, output_dir, num_classes, c
         sample = samples[index]
         raw = read_band(sample.image_path)
         target = load_mask(sample.label_path)
-        tensor = torch.from_numpy(np.repeat(normalize_image(raw)[None], channels, axis=0))[None]
+        # Same padding as the datamodule: a depth-5 UNet++ needs multiples of 32.
+        tensor = to_tensor(raw, profile, channels)[None]
         prediction = predict(module, tensor, device)[0].argmax(0).numpy().astype(np.int64)
+        prediction = prediction[: raw.shape[0], : raw.shape[1]]
         row = by_index[index]
         dice_text = {name: row[f"dice_{name}"] for name in class_names}
         save_prediction_panel(

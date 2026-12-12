@@ -1,14 +1,16 @@
-"""Train one SMP segmentation model on the predefined benchmark split.
+"""Train one SMP segmentation model on a benchmark split.
 
-    python -m src.train --data-root <peru> --run-name unetpp_r34_seed42 --seed 42
+    python -m src.train --dataset peru --run-name unetpp_r34_seed42 --seed 42
+    python -m src.train --dataset m4d  --run-name m4d_unetpp_r34_seed42 --seed 42
 
-One process == one seed. ``scripts/osf_multi1.sh`` fans the seeds out over a
-Slurm job array and evaluates every run afterwards.
+One process == one seed. The ``scripts/*_multi1.sh`` files fan the seeds out
+over a Slurm job array and evaluate every run afterwards.
 """
 from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import lightning as L
@@ -17,9 +19,17 @@ import torch
 from lightning.pytorch.callbacks import Callback, EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
 
-from src.config import CLASS_NAMES, DATA_ROOT, DEFAULT_CHANNELS, NUM_CLASSES, OUTPUT_ROOT
+from src.config import (
+    CLASS_NAMES,
+    DEFAULT_CHANNELS,
+    DEFAULT_PROFILE,
+    NUM_CLASSES,
+    OUTPUT_ROOT,
+    PROFILES,
+    get_profile,
+)
 from src.data import class_pixel_counts
-from src.datamodule import PeruDataModule
+from src.datamodule import SegDataModule
 from src.lit_module import SegLitModule
 from src.losses import (
     SEG_LOSSES,
@@ -35,7 +45,8 @@ MONITOR = "val_focus_dice"
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--data-root", type=Path, default=DATA_ROOT, help="dataset root (contains manifests/)")
+    parser.add_argument("--dataset", choices=sorted(PROFILES), default=DEFAULT_PROFILE)
+    parser.add_argument("--data-root", type=Path, default=None, help="default: the data root of --dataset")
     parser.add_argument("--output-dir", type=Path, default=None, help=f"parent directory of the run (default: {OUTPUT_ROOT})")
     parser.add_argument("--run-name", type=str, default="unetpp_r34", help="sub-directory of --output-dir that holds this run")
     parser.add_argument("--cache-dir", type=Path, default=None, help="class-frequency cache (default: <output-dir>/_cache)")
@@ -104,8 +115,8 @@ def parse_args(argv=None):
 
 
 class EpochPrinter(Callback):
-    """Two lines per epoch (validation, then training), read from the metrics Lightning has
-    already reduced; ``on_fit_start`` explains the ordering once.
+    """One or two lines per epoch (validation first, then training), read from the metrics
+    Lightning has already reduced; ``on_fit_start`` explains the ordering once.
 
     The internal logger connector reduces the ``on_epoch=True`` values before any
     user callback runs, so these are the current epoch's numbers.
@@ -114,12 +125,14 @@ class EpochPrinter(Callback):
     def on_fit_start(self, trainer, pl_module):
         if not trainer.is_global_zero:
             return
-        print(
-            'log: two lines per epoch - the "val_*" line is printed before the "train_*" line of '
+        message = (
+            'two lines per epoch - the "val_*" line is printed before the "train_*" line of '
             "the same epoch number, because Lightning runs the train-epoch-end callback after "
-            "validation has finished",
-            flush=True,
+            "validation has finished"
+            if trainer.enable_validation
+            else "one line per epoch (train_*): this run performs no validation"
         )
+        print(f"log: {message}", flush=True)
 
     def on_train_epoch_end(self, trainer, pl_module):
         if not trainer.is_global_zero or trainer.sanity_checking:
@@ -210,7 +223,7 @@ def resolve_accelerator(device: str) -> tuple[str, int]:
     raise ValueError(f"Unsupported device {device!r}")
 
 
-def train_frequencies(datamodule: PeruDataModule, cache_path: Path) -> np.ndarray:
+def train_frequencies(datamodule: SegDataModule, cache_path: Path) -> np.ndarray:
     if cache_path.is_file():
         counts = np.load(cache_path)
     else:
@@ -222,6 +235,9 @@ def train_frequencies(datamodule: PeruDataModule, cache_path: Path) -> np.ndarra
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    profile = get_profile(args.dataset)
+    if args.data_root is not None:
+        profile = replace(profile, data_root=Path(args.data_root))
 
     run_dir = Path(args.output_dir or OUTPUT_ROOT) / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -230,8 +246,8 @@ def main(argv=None) -> int:
 
     L.seed_everything(args.seed, workers=True)
 
-    datamodule = PeruDataModule(
-        data_root=args.data_root,
+    datamodule = SegDataModule(
+        profile=profile,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         channels=args.channels,
@@ -244,7 +260,9 @@ def main(argv=None) -> int:
 
     frequencies = None
     if args.class_weights == "invfreq":
-        frequencies = train_frequencies(datamodule, cache_dir / f"train_class_pixels_{NUM_CLASSES}c.npy")
+        # The cache is per dataset: a peru frequency table must never weight m4d.
+        cache_path = cache_dir / f"train_class_pixels_{profile.name}_{NUM_CLASSES}c.npy"
+        frequencies = train_frequencies(datamodule, cache_path)
     class_weights = class_weights_for(
         args.class_weights,
         frequencies=frequencies,
@@ -253,12 +271,9 @@ def main(argv=None) -> int:
         max_weight=args.max_class_weight,
     )
 
-    print(f"data_root={args.data_root}", flush=True)
-    print(
-        f"split_sizes train={len(datamodule.samples('train'))} "
-        f"val={len(datamodule.samples('val'))} test={len(datamodule.samples('test'))}",
-        flush=True,
-    )
+    print(f"dataset={profile.name} data_root={profile.data_root} pad_to={profile.pad_to}", flush=True)
+    active = {split: size for split, size in datamodule.split_sizes().items() if size}
+    print("split_sizes " + " ".join(f"{split}={size}" for split, size in active.items()), flush=True)
     if frequencies is not None:
         print(frequencies_to_text(frequencies, CLASS_NAMES), flush=True)
     print(describe_class_weights(class_weights, CLASS_NAMES), flush=True)
@@ -289,14 +304,23 @@ def main(argv=None) -> int:
         flush=True,
     )
 
+    # A dataset without a val split (M4D) skips validation entirely: no best.ckpt and no
+    # early stopping, so the final epoch (last.ckpt) is what gets evaluated.
+    validate = not args.no_validation and datamodule.has_split("val")
+    if not validate and not args.no_validation:
+        print(
+            f"note: dataset {profile.name!r} has no val split - validation, best.ckpt "
+            "and early stopping are disabled",
+            flush=True,
+        )
     monitor = MONITOR
     callbacks = [
         ModelCheckpoint(
             dirpath=run_dir,
             filename="best",
-            monitor=None if args.no_validation else monitor,
+            monitor=None if not validate else monitor,
             mode="max",
-            save_top_k=0 if args.no_validation else 1,
+            save_top_k=0 if not validate else 1,
             enable_version_counter=False,
         ),
         # `save_last=True` on the callback above only writes a last.ckpt *copy whenever a checkpoint
@@ -312,7 +336,7 @@ def main(argv=None) -> int:
         ),
         EpochPrinter(),
     ]
-    if args.patience > 0 and not args.no_validation:
+    if args.patience > 0 and validate:
         callbacks.append(EarlyStopping(monitor=monitor, mode="max", patience=args.patience))
 
     loggers = build_loggers(run_dir, args.tensorboard)
@@ -330,8 +354,8 @@ def main(argv=None) -> int:
         enable_progress_bar=False,
         enable_model_summary=False,
         num_sanity_val_steps=0,
-        check_val_every_n_epoch=None if args.no_validation else 1,
-        limit_val_batches=0 if args.no_validation else resolve_limit(args.limit_val_batches),
+        check_val_every_n_epoch=None if not validate else 1,
+        limit_val_batches=0 if not validate else resolve_limit(args.limit_val_batches),
         limit_train_batches=resolve_limit(args.limit_train_batches),
     )
     trainer.fit(module, datamodule)
