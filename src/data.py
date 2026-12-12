@@ -158,9 +158,10 @@ def to_tensor(
 ) -> torch.Tensor:
     """Normalise, pad to ``profile.pad_to`` and replicate to ``(channels, H, W)``.
 
-    Padding happens after normalisation, i.e. the border holds the value of a raw
-    zero (the darkest reachable intensity); :func:`src.metrics.valid_crop` removes
-    it again before anything is scored.
+    The padding is applied to the *normalised* map, so the border holds the value
+    0.0, i.e. the mean intensity of the dataset: the least artificial choice for the
+    border, since it is the value the encoder's normalisation statistics expect.
+    :func:`src.metrics.valid_crop` removes it again before anything is scored.
     """
     padded = pad_image(normalize_image(image, profile.norm_mean, profile.norm_std), profile.pad_to)
     stacked = np.repeat(padded[None], channels, axis=0)
@@ -206,11 +207,17 @@ def augment_pair(
     calibrated SAR intensities, and brightness/contrast jitter would destroy
     the radiometric meaning that separates oil from look-alikes.
 
+    A non-square patch can only be flipped and turned by 180 degrees: 90 degree
+    rotations would swap its edges and no longer fit the fixed padded input shape
+    (``DatasetProfile.pad_to``, e.g. M4D's 650x1250). Both the image and the mask
+    always get the same transform, so they stay aligned.
+
     ``rng=None`` draws from numpy's global RNG, which the data module seeds once
     per worker (and which advances with every item), so the augmentation differs
     between workers and between epochs.
     """
-    k = _randint(rng, 0, 4)
+    square = image.shape[0] == image.shape[1]
+    k = _randint(rng, 0, 4) if square else 2 * _randint(rng, 0, 2)
     if k:
         image = np.rot90(image, k)
         mask = np.rot90(mask, k)

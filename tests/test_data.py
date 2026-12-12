@@ -111,6 +111,21 @@ class TransformTests(unittest.TestCase):
             row, column = location[0]
             self.assertEqual(int(aug_image[row, column]), 0)
 
+    def test_non_square_patches_keep_their_shape_and_alignment(self) -> None:
+        # M4D is 650x1250: a 90 degree rotation would swap the edges and break the
+        # fixed padded input shape, so only flips and 180 degree turns are allowed.
+        image = np.arange(60, dtype=np.uint8).reshape(6, 10)
+        mask = np.zeros((6, 10), dtype=np.int64)
+        mask[0, 0] = 1
+        for seed in range(25):
+            aug_image, aug_mask = augment_pair(image, mask, np.random.default_rng(seed))
+            self.assertEqual(aug_image.shape, image.shape)
+            self.assertEqual(aug_mask.shape, mask.shape)
+            location = np.argwhere(aug_mask == 1)
+            self.assertEqual(len(location), 1)
+            row, column = location[0]
+            self.assertEqual(int(aug_image[row, column]), 0)
+
     def test_augmentation_is_deterministic_for_a_seed(self) -> None:
         image = np.arange(64, dtype=np.uint8).reshape(8, 8)
         mask = np.zeros((8, 8), dtype=np.int64)
@@ -192,8 +207,10 @@ class PaddingAndProfileTests(unittest.TestCase):
         self.assertEqual(tuple(tensor.shape), (1, 672, 1280))
         self.assertEqual(tensor.dtype, torch.float32)
         self.assertAlmostEqual(float(tensor[0, 0, 0]), (1.0 - M4D.norm_mean) / M4D.norm_std, places=5)
-        # The padded border holds the value of a raw zero intensity.
-        self.assertAlmostEqual(float(tensor[0, -1, -1]), (0.0 - M4D.norm_mean) / M4D.norm_std, places=5)
+        # The border is padded in normalised space, i.e. with the dataset mean intensity.
+        self.assertAlmostEqual(float(tensor[0, -1, -1]), 0.0, places=6)
+        self.assertTrue((tensor[0, 650:, :] == 0).all())
+        self.assertTrue((tensor[0, :, 1250:] == 0).all())
         # The peru profile pads nothing.
         self.assertEqual(tuple(to_tensor(raw[:512, :512], PERU, channels=3).shape), (3, 512, 512))
 
@@ -226,6 +243,14 @@ class PaddingAndProfileTests(unittest.TestCase):
         self.assertEqual(tuple(item["image"].shape), (1, 64, 128))
         self.assertEqual(tuple(item["mask"].shape), (64, 128))
         self.assertEqual(tuple(int(value) for value in item["valid_hw"]), (60, 100))
+
+        # ...and it stays that shape with augmentation on, whatever the draw is.
+        augmented = PatchDataset(samples, profile, channels=1, augment=True)
+        for _ in range(10):
+            item = augmented[0]
+            self.assertEqual(tuple(item["image"].shape), (1, 64, 128))
+            self.assertEqual(tuple(item["mask"].shape), (64, 128))
+            self.assertEqual(tuple(int(value) for value in item["valid_hw"]), (60, 100))
 
 
 @unittest.skipUnless(PERU.data_root.is_dir(), f"dataset not available at {PERU.data_root}")
