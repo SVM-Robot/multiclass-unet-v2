@@ -327,11 +327,17 @@ def main(argv=None) -> int:
         # is saved*, i.e. whenever the monitored metric improves - so last.ckpt silently held the
         # best epoch, not the final one. This callback has no monitor, which makes Lightning keep
         # the checkpoint of the last epoch under the fixed name `last.ckpt`.
+        #
+        # `save_on_train_epoch_end=True` is required, not cosmetic: ModelCheckpoint's automatic
+        # choice returns False whenever `check_val_every_n_epoch != 1` (which is how a run without
+        # a val split is configured), and the validation-end path cannot fire without a val loop -
+        # so an M4D-style run wrote no checkpoint at all.
         ModelCheckpoint(
             dirpath=run_dir,
             filename="last",
             monitor=None,
             save_top_k=1,
+            save_on_train_epoch_end=True,
             enable_version_counter=False,
         ),
         EpochPrinter(),
