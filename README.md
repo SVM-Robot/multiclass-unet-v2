@@ -176,10 +176,11 @@ evaluation `eval_val/` + `eval_test/` with `summary_*.json`, `per_sample_*.csv`,
 `panels/*.png`. Add `--tensorboard` to also write `tb_logs/` (needs the optional `tensorboard`
 package; the prepared venv does not ship it).
 
-### M4D (full resolution, no validation split)
+### M4D (full resolution)
 
 ```bash
 sbatch scripts/m4d_multi1.sh          # 3 seeds x 60 epochs + evaluation on the official test split
+sbatch scripts/m4d_multi1_val.sh      # 3 seeds x 200 epochs on a val fold, select on val_focus_dice
 ```
 
 M4D patches are 1250x650, which no depth-5 UNet++ accepts, so the dataset zero-pads them to
@@ -188,18 +189,28 @@ M4D patches are 1250x650, which no depth-5 UNet++ accepts, so the dataset zero-p
 The release has fewer images than peru but 3.3x more pixels per image: 1002 train images at batch 8
 is 126 steps per epoch, needing 13.5 GiB of activations in bf16 (6.8 GiB at batch 4, measured).
 
-| | peru | m4d |
-| --- | --- | --- |
-| patches (train/val/test) | 1594 / 81 / 338 | 1002 / - / 110 |
-| image size | 512x512 | 1250x650, padded to 672x1280 |
-| normalisation | `(x/255 - 0.4854) / 0.1782` | `(x/255 - 0.5111) / 0.2419` (measured on its train split) |
-| files | TIFF + PNG masks | JPEG + PNG masks (Pillow decodes the JPEG) |
-| validation | yes | none - validation, `best.ckpt` and early stopping switch themselves off |
+| | peru | m4d | m4d-val |
+| --- | --- | --- | --- |
+| patches (train/val/test) | 1594 / 81 / 338 | 1002 / - / 110 | 902 / 100 / 110 |
+| image size | 512x512 | 1250x650, padded to 672x1280 | same as m4d |
+| normalisation | `(x/255 - 0.4854) / 0.1782` | `(x/255 - 0.5111) / 0.2419` (measured on its train split) | same as m4d |
+| files | TIFF + PNG masks | JPEG + PNG masks (Pillow decodes the JPEG) | same as m4d |
+| validation | yes | none - validation, `best.ckpt` and early stopping switch themselves off | yes, 100 images (79 oil / 44 look-alike) |
 
-With no val split there is nothing to select on, so each seed trains its fixed 60 epochs and
-`last.ckpt` (the final epoch) is what gets evaluated. Class names, ids and order are identical to
+The release ships train/test only, so `m4d` has nothing to select on: each seed trains its fixed 60
+epochs and `last.ckpt` (the final epoch) is what gets evaluated. `m4d-val` is the same data with a
+100-image fold carved out of the train split by `scripts/make_m4d_val_fold.py` into
+`manifests/m4d_patch_manifest_val.tsv` (seed 0, stratified by class presence; the shipped manifest is
+left untouched, so the `m4d` baseline stays reproducible). The fold only makes the existing
+machinery usable - `val_focus_dice`, `best.ckpt`, early stopping and `--lr-scheduler`, all of which
+need a val loop - and `scripts/m4d_multi1_val.sh` runs it for 200 epochs with a plateau schedule and
+`--patience 25`, reporting the val-selected checkpoint. Selection is on val, never on test, so the
+number stays comparable with the M4D papers that pick their peak epoch on the test split.
+
+Class names, ids and order are identical to
 peru; `--class-weights invfreq` is recomputed from the M4D train split and cached under its own name
-(`runs/_cache/train_class_pixels_m4d_5c.npy`). Summaries now report `miou`, the headline number of
+(`runs/_cache/train_class_pixels_m4d_5c.npy`; `m4d-val` uses `..._m4d-val_5c.npy` for its 902-image
+split). Summaries report `miou`, the headline number of
 the M4D literature. For the notebooks, pass `dataset="m4d"` to `report.predict_sample`.
 
 Verification shortcut (unit tests + one tiny epoch + evaluation, GPU node):

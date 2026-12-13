@@ -6,7 +6,7 @@ output directory below. Edit them, or override them on the command line with
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -82,6 +82,24 @@ PROFILES: dict[str, DatasetProfile] = {
         notes="1250x650 JPEG patches, no val split, integer label maps are the canonical targets",
     ),
 }
+
+# The same data with a val fold carved out of the train split, so that a run has
+# something to select on (``val_focus_dice`` -> ``best.ckpt`` / early stopping /
+# ReduceLROnPlateau, all of which need a val loop). The fold is drawn by
+# ``scripts/make_m4d_val_fold.py`` (seed 0, stratified by class presence) into
+# ``manifests/m4d_patch_manifest_val.tsv``; the shipped manifest stays untouched,
+# so the no-val benchmark in ``scripts/m4d_multi1.sh`` remains reproducible.
+# Everything except the manifest and the partition sizes is the profile above.
+PROFILES["m4d-val"] = replace(
+    PROFILES["m4d"],
+    name="m4d-val",
+    manifest_rel="manifests/m4d_patch_manifest_val.tsv",
+    split_sizes={"train": 902, "val": 100, "test": 110},
+    notes=(
+        "m4d with a 100-image val fold taken from its train split "
+        "(902/100/110); val contains 79 oil / 44 look-alike images"
+    ),
+)
 DEFAULT_PROFILE = "peru"
 
 
