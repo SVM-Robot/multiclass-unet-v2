@@ -12,7 +12,9 @@ from src import report, summarize_seeds
 from src.config import CLASS_NAMES
 
 
-def write_run(root: Path, split: str = "test", focus: float = 0.42, num_images: int = 3) -> Path:
+def write_run(
+    root: Path, split: str = "test", focus: float = 0.42, num_images: int = 3, miou: float | None = None
+) -> Path:
     """Write a minimal ``eval_<split>`` directory in the format src.evaluate produces."""
     directory = root / f"eval_{split}"
     directory.mkdir(parents=True, exist_ok=True)
@@ -48,6 +50,9 @@ def write_run(root: Path, split: str = "test", focus: float = 0.42, num_images: 
         "pred_pixel_share": [0.9, 0.02, 0.03, 0.0, 0.05],
         "truth_pixel_share": [0.85, 0.06, 0.05, 0.0, 0.04],
     }
+    # Summaries written before the M4D support have no `miou` key; None reproduces that.
+    if miou is not None:
+        summary["miou"] = miou
     (directory / f"summary_{split}.json").write_text(json.dumps(summary))
 
     header = "index,sample_id,mask_id,scene_id,focus_dice,gt_focus_px,pred_focus_px," + ",".join(
@@ -118,6 +123,46 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(report_json["focus_dice_mean"], 0.5, places=9)
         self.assertAlmostEqual(report_json["focus_dice_std"], 0.1, places=9)
         self.assertEqual(report_json["runs"], ["run_a", "run_b"])
+
+    def test_compare_runs_reports_pooled_iou_and_miou(self) -> None:
+        write_run(self.root / "run_a", focus=0.4, miou=0.60)
+        write_run(self.root / "run_b", focus=0.6, miou=0.64)
+
+        markdown, report_json = report.compare_runs([self.root / "run_a", self.root / "run_b"], split="test")
+
+        self.assertAlmostEqual(report_json["miou_mean"], 0.62, places=9)
+        self.assertAlmostEqual(report_json["per_class_iou_mean"]["oil"], 0.42, places=9)
+        self.assertNotIn("runs_without_miou", report_json)
+        self.assertIn("mIoU", markdown)
+
+    def test_compare_runs_derives_miou_from_the_per_class_ious(self) -> None:
+        """The peru summaries predate the `miou` key; their IoU columns still give mIoU."""
+        write_run(self.root / "new", focus=0.4, miou=0.60)
+        write_run(self.root / "old", focus=0.6)  # no `miou`, like everything before the M4D support
+
+        markdown, report_json = report.compare_runs([self.root / "new", self.root / "old"], split="test")
+
+        self.assertEqual(report_json["runs_with_derived_miou"], ["old"])
+        self.assertNotIn("runs_without_miou", report_json)
+        self.assertAlmostEqual(report_json["miou_mean"], (0.60 + 0.42) / 2, places=9)
+        self.assertNotIn("n/a", markdown)
+
+    def test_compare_runs_reports_nan_free_metrics_when_iou_is_absent(self) -> None:
+        """A summary with no IoU at all must not turn the means into nan or break JSON."""
+        write_run(self.root / "new", focus=0.4, miou=0.60)
+        run_old = write_run(self.root / "old", focus=0.6)
+        summary_path = run_old / "eval_test" / "summary_test.json"
+        summary = json.loads(summary_path.read_text())
+        for entry in summary["per_class"].values():
+            del entry["iou_dataset"]
+        summary_path.write_text(json.dumps(summary))
+
+        markdown, report_json = report.compare_runs([self.root / "new", self.root / "old"], split="test")
+
+        self.assertEqual(report_json["runs_without_miou"], ["old"])
+        self.assertAlmostEqual(report_json["miou_mean"], 0.60, places=9)
+        self.assertIn("n/a", markdown)
+        json.dumps(report_json, allow_nan=False)  # nan would make the report invalid JSON
 
     def test_compare_seeds_requires_at_least_one_evaluated_run(self) -> None:
         with self.assertRaises(FileNotFoundError):

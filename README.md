@@ -150,7 +150,15 @@ sbatch scripts/osf_multi1.sh --epochs 20 --dice-weight 0.5     # extra flags rea
 # aggregate the seeds afterwards
 python -m src.summarize_seeds --runs-root runs --pattern 'unetpp_r34_seed*' --split test
 python -m src.summarize_seeds --run unetpp_r34_seed42 --run unetpp_r34_seed1 --split test   # pick runs
+```
 
+The aggregate prints two tables - pooled/image-wise Dice (the repository's own `focus_dice`) and
+pooled IoU per class with `mIoU`, the convention the M4D literature quotes - and writes both into
+`summary_seeds_<split>.json`. A summary written before `mIoU` existed (the peru runs) has no `miou`
+key, so `compare_runs` derives it from that run's per-class IoUs and names it under
+`runs_with_derived_miou`; a run with no IoU at all is reported as `n/a` and left out of the means.
+
+```bash
 # one run interactively
 python -m src.train --data-root /path/to/peru --output-dir runs --run-name dev --encoder resnet18 \
     --encoder-weights none --encoder-depth 3 --decoder-channels 32 16 8 --epochs 2 \
@@ -265,7 +273,7 @@ there, which is why selection uses oil + look-alike and runs are repeated over s
 
 | notebook | needs | shows |
 | --- | --- | --- |
-| `notebooks/summarize_seeds.ipynb` | numpy + matplotlib (the light `venv-notebook`), no GPU, no torch | which runs exist, mean ± std over the runs you name, per-run bars, `summary_seeds_<split>.json` |
+| `notebooks/summarize_seeds.ipynb` | numpy + matplotlib (the light `venv-notebook`), no GPU, no torch | which runs exist, mean ± std over the runs you name (Dice and pooled IoU / mIoU), per-run bars, `summary_seeds_<split>.json` |
 | `notebooks/inspect_results.ipynb` | torch + rasterio (the training env, or a local clone with the checkpoint) | per-class table, confusion matrix, per-class bars, worst/best images, saved panels, live single-sample inference |
 
 Both are thin wrappers around `src/report.py`, and each starts with an **EDIT ME** path cell

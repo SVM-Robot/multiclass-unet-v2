@@ -50,6 +50,34 @@ STALE_NOTE = (
 )
 
 
+def _mean_std(values) -> tuple[float, float]:
+    """Mean and std over the runs that carry the metric (``nan`` when none does).
+
+    The Dice columns every summary has are averaged over all runs; the IoU columns
+    arrived with the M4D support, so a run evaluated before that has no ``miou``
+    key and must not turn the average of the runs that do into ``nan``.
+    """
+    finite = np.asarray(list(values), dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return float("nan"), float("nan")
+    return float(finite.mean()), float(finite.std())
+
+
+def _fmt(value: float | None, digits: int = 3) -> str:
+    """Format a metric, or ``n/a`` when the run does not have it."""
+    return f"{value:.{digits}f}" if value is not None and np.isfinite(value) else "n/a"
+
+
+def _report(value: float | None) -> float | None:
+    """The metric as it goes into the report dict: ``None`` when nothing was averaged.
+
+    ``nan`` cannot represent that: it is not valid JSON and ``nan != nan``, so two
+    reports of the same runs (explicit list vs. glob) would never compare equal.
+    """
+    return None if value is None or not np.isfinite(value) else float(value)
+
+
 def summary_markdown(summary: dict, class_names: Sequence[str] = CLASS_NAMES) -> str:
     """Markdown table of per-class metrics plus the headline numbers."""
     lines = [
@@ -305,7 +333,14 @@ def compare_runs(
     split: str = "test",
     class_names: Sequence[str] = CLASS_NAMES,
 ) -> tuple[str, dict]:
-    """Aggregate ``eval_<split>/summary_<split>.json`` over an explicit list of runs."""
+    """Aggregate ``eval_<split>/summary_<split>.json`` over an explicit list of runs.
+
+    Two tables come out of it: pooled/image-wise Dice (the repository's own
+    headline, ``focus_dice``) and pooled IoU per class with ``mIoU`` (the M4D
+    literature's convention). Runs whose summary has no IoU - everything
+    evaluated before the M4D support - are reported as ``n/a`` and left out of
+    the IoU means instead of poisoning them.
+    """
     runs = [Path(run) for run in runs]
     if not runs:
         raise ValueError("compare_runs() needs at least one run directory")
@@ -317,6 +352,23 @@ def compare_runs(
     # Summaries from before the metric fix cannot provide this column.
     focus_present = np.array([summary.get("focus_dice_present", np.nan) for summary in summaries])
     micro = np.array([summary["micro_dice"] for summary in summaries])
+    # IoU is the M4D literature's headline convention; summaries written before that
+    # key existed simply have no IoU to average, so it is read defensively.
+    iou_pooled = np.array(
+        [[summary["per_class"][name].get("iou_dataset", np.nan) for name in class_names] for summary in summaries],
+        dtype=float,
+    )
+    iou_present = np.array(
+        [[summary["per_class"][name].get("iou", np.nan) for name in class_names] for summary in summaries],
+        dtype=float,
+    )
+    miou_stored = np.array([summary.get("miou", np.nan) for summary in summaries], dtype=float)
+    # A summary predating the `miou` field still carries the per-class IoUs that mIoU is
+    # the mean of, so derive it. Only when every class is scored: `miou` in
+    # src.metrics averages the classes present in the data, not all five blindly.
+    derived = np.where(np.isfinite(iou_pooled).all(axis=1), iou_pooled.mean(axis=1), np.nan)
+    miou = np.where(np.isfinite(miou_stored), miou_stored, derived)
+    micro_iou = np.array([summary.get("micro_iou", np.nan) for summary in summaries], dtype=float)
 
     lines = [
         f"**{len(runs)} runs** on split `{split}`: "
@@ -340,6 +392,50 @@ def compare_runs(
         + " | ".join(f"{pooled[:, i].mean():.4f} +- {pooled[:, i].std():.4f}" for i in range(len(class_names)))
         + " |"
     )
+    # The same runs in the convention the M4D literature quotes: per-class IoU pooled
+    # over the split, averaged over the five classes (= mIoU).
+    miou_mean, miou_std = _mean_std(miou)
+    micro_iou_mean, micro_iou_std = _mean_std(micro_iou)
+    iou_columns = [_mean_std(iou_pooled[:, i]) for i in range(len(class_names))]
+    lines += [
+        "",
+        "| run | mIoU | micro IoU | " + " | ".join(f"IoU {name} (pooled)" for name in class_names) + " |",
+        "| --- | --- | --- | " + " | ".join("---" for _ in class_names) + " |",
+    ]
+    for position, (run, summary) in enumerate(zip(runs, summaries)):
+        values = " | ".join(_fmt(summary["per_class"][name].get("iou_dataset", np.nan)) for name in class_names)
+        # The effective mIoU: stored when the summary has it, derived from the IoUs otherwise.
+        lines.append(
+            f"| {run.name} | {_fmt(miou[position])} | {_fmt(summary.get('micro_iou', np.nan))}"
+            f" | {values} |"
+        )
+    lines.append(
+        f"| **mean +- std** | {_fmt(miou_mean, 4)} +- {_fmt(miou_std, 4)} | "
+        f"{_fmt(micro_iou_mean, 4)} +- {_fmt(micro_iou_std, 4)} | "
+        + " | ".join(f"{_fmt(m, 4)} +- {_fmt(s, 4)}" for m, s in iou_columns)
+        + " |"
+    )
+    # Sorted: the report must not depend on the order the runs were listed in.
+    derived_only = sorted(
+        run.name for run, stored, value in zip(runs, miou_stored, miou) if not np.isfinite(stored) and np.isfinite(value)
+    )
+    missing_miou = sorted(run.name for run, value in zip(runs, miou) if not np.isfinite(value))
+    if derived_only:
+        lines += [
+            "",
+            "_summaries predating the `miou` field: "
+            + ", ".join(f"`{name}`" for name in derived_only)
+            + ", mIoU taken as the mean of their per-class IoUs_",
+        ]
+    if missing_miou:
+        lines += [
+            "",
+            "_mIoU is n/a for "
+            + ", ".join(f"`{name}`" for name in missing_miou)
+            + f"_: those summaries carry no per-class IoU either - regenerate with "
+            f"`python -m src.evaluate --checkpoint <run>/best.ckpt --split {split}`_",
+        ]
+
     report = {
         "runs": [run.name for run in runs],
         "focus_dice_mean": float(focus.mean()),
@@ -352,8 +448,24 @@ def compare_runs(
         "per_class_std": {name: float(pooled[:, i].std()) for i, name in enumerate(class_names)},
         "per_class_present_mean": {name: float(present[:, i].mean()) for i, name in enumerate(class_names)},
         "per_class_present_std": {name: float(present[:, i].std()) for i, name in enumerate(class_names)},
+        "miou_mean": _report(miou_mean),
+        "miou_std": _report(miou_std),
+        "micro_iou_mean": _report(micro_iou_mean),
+        "micro_iou_std": _report(micro_iou_std),
+        "per_class_iou_mean": {name: _report(iou_columns[i][0]) for i, name in enumerate(class_names)},
+        "per_class_iou_std": {name: _report(iou_columns[i][1]) for i, name in enumerate(class_names)},
+        "per_class_iou_present_mean": {
+            name: _report(_mean_std(iou_present[:, i])[0]) for i, name in enumerate(class_names)
+        },
+        "per_class_iou_present_std": {
+            name: _report(_mean_std(iou_present[:, i])[1]) for i, name in enumerate(class_names)
+        },
         "focus_classes": [class_names[index] for index in FOCUS_CLASSES],
     }
+    if derived_only:
+        report["runs_with_derived_miou"] = derived_only
+    if missing_miou:
+        report["runs_without_miou"] = missing_miou
     if any(is_stale_summary(summary) for summary in summaries):
         lines += ["", STALE_NOTE]
         report["stale_runs"] = [run.name for run, summary in zip(runs, summaries) if is_stale_summary(summary)]
