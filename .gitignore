@@ -18,3 +18,6 @@ runs/logs/*
 
 # datasets, if symlinked locally
 data/
+
+# notebook outputs (figures and the scan cache)
+notebooks/figures/

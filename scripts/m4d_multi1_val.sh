@@ -110,15 +110,23 @@ python -u -m src.train \
     --device cuda \
     "$@"
 
-# Selection is on val, so best.ckpt is the checkpoint that gets reported.
+# Selection is on val, so best.ckpt is the checkpoint that gets reported. The test split also
+# writes the per-sample probability payloads (eval_test/probs, ~1 GB) that src.inspect and
+# notebooks/uncertainty_analysis.ipynb read; add "--save-probabilities" to the val call too if
+# you want the same view of the fold.
 for SPLIT in val test; do
+    PROBS=""
+    if [ "${SPLIT}" = "test" ]; then
+        PROBS="--save-probabilities"
+    fi
     python -u -m src.evaluate \
         --dataset "${DATASET}" \
         --data-root "${DATA_ROOT}" \
         --checkpoint "${RUN_DIR}/best.ckpt" \
         --split "${SPLIT}" \
         --batch-size "${BATCH_SIZE}" \
-        --device cuda
+        --device cuda \
+        ${PROBS}
 done
 
 echo "done=$(date -Is) run_dir=${RUN_DIR}"

@@ -4,9 +4,15 @@
 
 Writes into ``<checkpoint dir>/eval_<split>/``:
 
-* ``summary_<split>.json``   per-class metrics, macro/micro summary, confusion matrix
-* ``per_sample_<split>.csv`` per-image dice per class (used to rank failures)
+* ``summary_<split>.json``   per-class metrics, macro/micro summary, confusion matrix,
+                             plus the split-level uncertainty budget
+* ``per_sample_<split>.csv`` per-image dice per class and per-image uncertainty
+                             (entropy, margin, ambiguous / confidently-wrong shares)
 * ``panels/*.png``           input | ground truth | prediction | focus-error panels
+* ``probs/*.npz``            with ``--save-probabilities``: the softmax, the truth
+                             mask and the input band of every image, so the
+                             uncertainty analysis and its notebook run anywhere
+                             with numpy alone (``src.uncertainty``)
 * ``eval_args.json``         exact command line and resolved settings
 
 Runs on CPU, so it can also be used locally after cloning the repository and
@@ -28,6 +34,7 @@ from src.data import read_band, to_tensor
 from src.datamodule import SegDataModule
 from src.lit_module import load_trained_module
 from src.metrics import MetricAccumulator, batch_stats, per_image_scores, pixel_confusion, valid_crop
+from src import uncertainty
 from src.visualize import save_prediction_panel
 
 
@@ -44,6 +51,26 @@ def parse_args(argv=None):
     parser.add_argument("--max-samples", type=int, default=-1, help="-1 = the whole split")
     parser.add_argument("--save-panels", type=int, default=8, help="number of prediction panels to write (0 disables)")
     parser.add_argument("--panel-seed", type=int, default=0)
+    parser.add_argument(
+        "--save-probabilities",
+        action="store_true",
+        default=False,
+        help="write eval_<split>/probs/<sample_id>.npz (softmax, mask, input) for src.uncertainty",
+    )
+    parser.add_argument(
+        "--prob-dtype",
+        choices=uncertainty.PROB_DTYPES,
+        default="float16",
+        help="float16 keeps the probabilities exact; uint8 stores round(p*255) in a quarter of the space",
+    )
+    parser.add_argument(
+        "--prob-layout",
+        choices=uncertainty.PAYLOAD_LAYOUTS,
+        default="probs+target+image",
+        help="which arrays a payload carries; probs+target+image makes the notebook self-contained",
+    )
+    parser.add_argument("--entropy-threshold", type=float, default=uncertainty.DEFAULT_ENTROPY_THRESHOLD)
+    parser.add_argument("--margin-threshold", type=float, default=uncertainty.DEFAULT_MARGIN_THRESHOLD)
     parser.add_argument("--allow-split-mismatch", action="store_true", default=False)
     return parser.parse_args(argv)
 
@@ -97,11 +124,15 @@ def main(argv=None) -> int:
     samples = datamodule.samples(args.split)
     limit = len(samples) if args.max_samples < 0 else min(args.max_samples, len(samples))
 
+    output_dir = Path(args.output_dir) if args.output_dir else Path(args.checkpoint).parent / f"eval_{args.split}"
+    probs_dir = output_dir / "probs"
     loader = datamodule.loader(args.split, shuffle=False)
     accumulator = MetricAccumulator(num_classes, class_names)
     confusion = np.zeros((num_classes, num_classes), dtype=np.int64)
     rows: list[dict] = []
     seen = 0
+    budget: dict[str, float] = {}
+    uncertainty_classes = [index for index in FOCUS_CLASSES if index < num_classes]
 
     for batch in loader:
         if seen >= limit:
@@ -116,6 +147,9 @@ def main(argv=None) -> int:
 
         tp, fp, fn, _ = batch_stats(logits, targets, num_classes)
         dice = per_image_scores(tp, fp, fn)
+        # One softmax per batch: the uncertainty columns, the payloads and the
+        # per-image counts all read it, so nothing is recomputed per sample.
+        probabilities = torch.softmax(logits, dim=1).numpy()
         focus_index = [index for index in FOCUS_CLASSES if index < num_classes]
         for position, sample_index in enumerate(indices):
             if seen >= limit:
@@ -139,7 +173,42 @@ def main(argv=None) -> int:
             for class_index, name in enumerate(class_names):
                 row[f"dice_{name}"] = float(dice[position, class_index])
                 row[f"gt_px_{name}"] = int(tp[position, class_index] + fn[position, class_index])
+            sample_probabilities = probabilities[position]
+            sample_target = targets[position].numpy().astype(np.uint8)
+            pixel_values = uncertainty.pixel_summary(
+                sample_probabilities,
+                sample_target,
+                entropy_threshold=args.entropy_threshold,
+                margin_threshold=args.margin_threshold,
+            )
+            row.update({key: value for key, value in pixel_values.items() if key != "pixels"})
+            row["pixels"] = int(pixel_values["pixels"])
+            for class_index in uncertainty_classes:
+                row.update(
+                    uncertainty.class_pixel_summary(
+                        sample_probabilities,
+                        sample_target,
+                        class_index,
+                        class_names[class_index],
+                        entropy_threshold=args.entropy_threshold,
+                        margin_threshold=args.margin_threshold,
+                    )
+                )
+            for key, value in pixel_values.items():
+                budget[key] = budget.get(key, 0.0) + float(value)
             rows.append(row)
+            if args.save_probabilities:
+                # The input band is not carried by the datamodule (it holds the
+                # normalised tensor), so it is read back from disk - one small
+                # JPEG/GeoTIFF per image, and only when the layout asks for it.
+                raw = read_band(sample.image_path) if "image" in args.prob_layout else None
+                uncertainty.save_payload(
+                    uncertainty.payload_path(probs_dir, sample.sample_id),
+                    probs=sample_probabilities,
+                    target=sample_target if "target" in args.prob_layout else None,
+                    image=raw,
+                    prob_dtype=args.prob_dtype,
+                )
 
     summary = accumulator.compute()
     summary["split"] = args.split
@@ -149,12 +218,19 @@ def main(argv=None) -> int:
     summary["pred_pixel_share"] = (confusion.sum(0) / max(confusion.sum(), 1)).tolist()
     summary["truth_pixel_share"] = (confusion.sum(1) / max(confusion.sum(), 1)).tolist()
 
-    output_dir = Path(args.output_dir) if args.output_dir else Path(args.checkpoint).parent / f"eval_{args.split}"
     output_dir.mkdir(parents=True, exist_ok=True)
+    summary["uncertainty"] = {
+        **budget,
+        "entropy_threshold": args.entropy_threshold,
+        "margin_threshold": args.margin_threshold,
+        "categories": list(uncertainty.CATEGORY_NAMES),
+    }
     (output_dir / f"summary_{args.split}.json").write_text(json.dumps(summary, indent=2))
     np.save(output_dir / f"confusion_{args.split}.npy", confusion)
 
-    fieldnames = (
+    # The rows carry the uncertainty columns too, and every row has the same keys
+    # (an absent class reports nan), so the header is simply the first row's order.
+    fieldnames = list(rows[0]) if rows else (
         ["index", "sample_id", "mask_id", "scene_id", "focus_dice", "gt_focus_px", "pred_focus_px"]
         + [f"dice_{name}" for name in class_names]
         + [f"gt_px_{name}" for name in class_names]
@@ -173,6 +249,29 @@ def main(argv=None) -> int:
     from src.metrics import format_metrics
 
     print(format_metrics(summary, class_names), flush=True)
+
+    if args.save_probabilities:
+        uncertainty.write_meta(
+            probs_dir,
+            {
+                "checkpoint": str(args.checkpoint),
+                "dataset": profile.name,
+                "split": args.split,
+                "class_names": class_names,
+                "num_classes": num_classes,
+                "channel_class_ids": list(range(num_classes)),
+                "prob_dtype": args.prob_dtype,
+                "prob_layout": args.prob_layout,
+                "entropy_threshold": args.entropy_threshold,
+                "margin_threshold": args.margin_threshold,
+                "samples": seen,
+                "note": (
+                    "probs/<sample_id>.npz: probs (C,H,W) over the classes above, target (H,W) class ids, "
+                    "image (H,W) uint8. Cropped to the real image size; read with src.uncertainty.load_payload."
+                ),
+            },
+        )
+        print(f"probabilities={seen} dtype={args.prob_dtype} -> {probs_dir}", flush=True)
 
     if args.save_panels > 0 and rows:
         write_panels(module, samples, rows, args, device, output_dir, num_classes, class_names, channels, profile)

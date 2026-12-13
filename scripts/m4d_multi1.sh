@@ -88,12 +88,14 @@ python -u -m src.train \
     --device cuda \
     "$@"
 
-# `last.ckpt` is the final epoch; there is no val split on this dataset.
+# `last.ckpt` is the final epoch; there is no val split on this dataset. The probability
+# payloads (eval_test/probs, ~1 GB) are what src.inspect and the uncertainty notebook read.
 python -u -m src.evaluate \
     --dataset "${DATASET}" \
     --data-root "${DATA_ROOT}" \
     --checkpoint "${RUN_DIR}/last.ckpt" \
     --split test \
+    --save-probabilities \
     --device cuda
 
 echo "done=$(date -Is) run_dir=${RUN_DIR}"

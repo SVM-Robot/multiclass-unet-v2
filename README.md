@@ -275,9 +275,11 @@ there, which is why selection uses oil + look-alike and runs are repeated over s
 | --- | --- | --- |
 | `notebooks/summarize_seeds.ipynb` | numpy + matplotlib (the light `venv-notebook`), no GPU, no torch | which runs exist, mean ± std over the runs you name (Dice and pooled IoU / mIoU), per-run bars, `summary_seeds_<split>.json` |
 | `notebooks/inspect_results.ipynb` | torch + rasterio (the training env, or a local clone with the checkpoint) | per-class table, confusion matrix, per-class bars, worst/best images, saved panels, live single-sample inference |
+| `notebooks/uncertainty_analysis.ipynb` | numpy + matplotlib + the `probs/` payloads, no GPU, no torch, no dataset | pixel verdicts, per-class uncertainty, who-is-read-as-whom, object and boundary analysis, and full single-sample inspection with every probability channel |
 
-Both are thin wrappers around `src/report.py`, and each starts with an **EDIT ME** path cell
-(`REPO_ROOT`, `RUNS_ROOT`, `SPLIT`, `PATTERN`, `RUN_NAMES` / `RUN_DIR`, `DATA_ROOT`, `CHECKPOINT`).
+All three are thin wrappers - the first two around `src/report.py`, the third around
+`src/uncertainty.py` - and each starts with an **EDIT ME** path cell (`REPO_ROOT`, `RUNS_ROOT`,
+`SPLIT`, `PATTERN`, `RUN_NAMES` / `RUN_DIR`, `DATA_ROOT`, `CHECKPOINT`).
 
 The light one is the notebook twin of the CLI, and can also be executed headless:
 
@@ -289,7 +291,89 @@ python -m src.summarize_seeds --run unetpp_r34_seed42 --run unetpp_r34_seed1 --s
 
 ---
 
-## 10. A/B checklist
+## 10. Where is the model confused?
+
+`src.uncertainty` turns the softmax of every test image into a verdict per pixel, a per-class
+uncertainty profile and a per-object table; `src.inspect` and `notebooks/uncertainty_analysis.ipynb`
+are the two ways in. The verdict of a pixel is one of four, and the interesting split is
+sure/unsure, not right/wrong:
+
+| category | meaning |
+| --- | --- |
+| `correct_confident` | right, and the model knew it |
+| `correct_ambiguous` | right, but the pixel could have gone either way |
+| `wrong_ambiguous` | wrong on a pixel the model was unsure about (needs data or context) |
+| `wrong_confident` | **wrong and sure** - the one a retrain changes, and the one to look at |
+
+A pixel is *ambiguous* when its entropy reaches `--entropy-threshold` (normalized by `log(C)`, so
+1.0 is uniform) or its margin (`p1st - p2nd`) falls to `--margin-threshold`. Defaults are 0.5 and
+0.2, recorded in `probs/meta.json` with every payload.
+
+### Payloads: the softmax, kept
+
+```bash
+python -m src.evaluate --dataset m4d-val --checkpoint runs/m4dval_unetpp_r34_seed42/best.ckpt \
+    --split test --save-probabilities [--prob-dtype uint8] [--prob-layout probs+target+image]
+```
+
+One `eval_<split>/probs/<sample_id>.npz` per image: `probs` `(5, H, W)`, `target` `(H, W)`, `image`
+`(H, W)`, cropped to the real image size, plus `probs/meta.json` describing the channels, dtype and
+thresholds. `src.uncertainty.load_payload` reads them back, so **nothing downstream needs torch,
+the dataset or a GPU** - which is what lets the notebook run on a laptop.
+
+| option | size per image | note |
+| --- | --- | --- |
+| `--prob-dtype float16` (default) | ~9.2 MB | exact to 5e-4, the whole 5-class softmax |
+| `--prob-dtype uint8` | ~2.7 MB | `round(p*255)`: at most 0.004 per probability, 50x below the margin threshold |
+| `--prob-layout probs` | ~2.3 MB (float16) | probabilities only; the input band then has to come from the dataset |
+
+A full M4D split is 100-110 images, so ~1.0 GB per split per seed at the default settings and
+~0.3 GB with `uint8`. The pay-as-you-go trick: payloads are only written for the split you ask for,
+so `--split test` on the three seeds costs ~3 GB. `scripts/m4d_multi1_val.sh` enables it for the
+test split; add `--save-probabilities` to the val evaluation (or to `scripts/osf_multi1.sh` for
+peru) when you want the same view of another split.
+
+### The three ways to look
+
+```bash
+# 1. rank the split: which images are the worst, and why
+python -m src.inspect --run runs/m4dval_unetpp_r34_seed42 --split test --table --rank confident_wrong_px
+
+# 2. draw individual samples: 7 panels each (input, truth, prediction, verdict, entropy, margin,
+#    focus errors) plus one probability map per class with --probabilities
+python -m src.inspect --run runs/m4dval_unetpp_r34_seed42 --split test --samples worst:8 --probabilities
+python -m src.inspect --run runs/m4dval_unetpp_r34_seed42 --split test --samples 3,17 --zoom 200,520,200,600
+
+# 3. objects: every connected oil / look-alike region, ground truth and prediction, with its
+#    area, error, confidently-wrong share and boundary-vs-interior breakdown
+python -m src.inspect --run runs/m4dval_unetpp_r34_seed42 --split test --objects
+```
+
+Outputs land in `eval_<split>/inspect/`: `samples/*.png`, `objects_<split>.csv`,
+`uncertainty_summary.md`, `objects_area.png`, `objects_boundary.png`.
+
+`--samples` takes `worst:N`, `random:N`, or a comma-separated list of sample ids / indices; `--rank`
+picks the column to rank by (`confident_wrong_px`, `oil_confident_wrong_px`, `focus_dice`, ...); a
+run whose evaluation predates `--save-probabilities` still works for the figures if you pass
+`--checkpoint` (that path needs torch + the dataset again).
+
+`notebooks/uncertainty_analysis.ipynb` is the interactive version: it scans a split (cached under
+`notebooks/figures/uncertainty/`), prints the verdict budget, the per-class uncertainty and the
+confusion table, then lets you call `show_sample("img_0003")` / `zoom_sample("img_0003", 200, 520,
+200, 600)` to see one image with every probability channel, and runs the object analysis.
+
+The object table answers the four questions that motivate it: are the errors **objects** (compare
+`wrong frac` per object with the split-level `frac_wrong`), are they **boundaries** (`boundary wrong`
+vs `interior wrong`, weighted over the boundary/interior pixels), are they **small things** (the
+area bins), or are they **confident** (a learned bias, which is what the confidently-wrong column
+and the verdict maps show). `tests/test_uncertainty.py` pins the pixel algebra: the four categories
+partition the image, the entropy of a uniform pixel is `log C`, the run-length labeller agrees with
+`scipy.ndimage.label` wherever scipy is installed, and an object's boundary and interior rates come
+from the right pixel counts.
+
+---
+
+## 11. A/B checklist
 
 Change one thing at a time, always against the same fixed split:
 
@@ -304,7 +388,7 @@ Change one thing at a time, always against the same fixed split:
 
 ---
 
-## 11. Layout
+## 12. Layout
 
 ```
 src/config.py         paths + dataset constants (EDIT ME)
@@ -318,7 +402,10 @@ src/train.py          training entry point
 src/evaluate.py       evaluation entry point (CPU-capable)
 src/report.py         analysis helpers used by the notebook
 src/summarize_seeds.py  mean +- std across runs
-src/visualize.py      palette, error maps, panels
+src/uncertainty.py    entropy / margin / verdicts, connected components, per-object tables
+src/inspect.py        CLI: ranked table, sample figures, object analysis
+src/visualize.py      palette, error maps, panels, uncertainty figures
+notebooks/uncertainty_analysis.ipynb  the interactive confusion analysis
 scripts/osf_multi1.sh   final Slurm array job (train + evaluate per seed)
 scripts/smoke_test.sh   quick end-to-end check
 tests/                  unittest suite (no pytest needed)
