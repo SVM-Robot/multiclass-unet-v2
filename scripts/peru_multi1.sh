@@ -5,13 +5,13 @@
 # One Slurm array task per seed; each task trains one model and evaluates it on
 # the validation and test splits.
 #
-#     sbatch scripts/osf_multi1.sh                 # 3 seeds (the default)
-#     sbatch scripts/osf_multi1.sh --epochs 20     # extra flags go to src.train
+#     sbatch scripts/peru_multi1.sh                 # 3 seeds (the default)
+#     sbatch scripts/peru_multi1.sh --epochs 20     # extra flags go to src.train
 #
 # Afterwards (once every array task has finished):
 #     python -m src.summarize_seeds --runs-root runs --pattern 'unetpp_r34_seed*' --split test
 # ---------------------------------------------------------------------------
-#SBATCH --job-name=osf_multi1
+#SBATCH --job-name=peru_multi1
 #SBATCH --account=NN8106K
 #SBATCH --partition=accel
 #SBATCH --time=06:00:00

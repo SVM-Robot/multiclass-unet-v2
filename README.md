@@ -330,7 +330,7 @@ the dataset or a GPU** - which is what lets the notebook run on a laptop.
 A full M4D split is 100-110 images, so ~1.0 GB per split per seed at the default settings and
 ~0.3 GB with `uint8`. The pay-as-you-go trick: payloads are only written for the split you ask for,
 so `--split test` on the three seeds costs ~3 GB. `scripts/m4d_multi1_val.sh` enables it for the
-test split; add `--save-probabilities` to the val evaluation (or to `scripts/osf_multi1.sh` for
+test split; add `--save-probabilities` to the val evaluation (or to `scripts/peru_multi1.sh` for
 peru) when you want the same view of another split.
 
 ### The three ways to look
