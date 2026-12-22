@@ -54,6 +54,10 @@ def parse_args(argv=None):
     parser.add_argument("--arch", choices=sorted(ARCHITECTURES), default="unetplusplus")
     parser.add_argument("--encoder", type=str, default="resnet34")
     parser.add_argument("--encoder-weights", type=str, default="imagenet", help="'none' for random init")
+    parser.add_argument(
+        "--input-adapter", choices=("none", "spatial_linear", "spatial_nonlinear"), default="none",
+        help="optional matched 1->8 3x3 -> 3-channel SAR adapter before the pretrained RGB stem",
+    )
     parser.add_argument("--encoder-depth", type=int, default=5)
     parser.add_argument("--decoder-channels", type=int, nargs="*", default=None)
     parser.add_argument(
@@ -287,6 +291,7 @@ def main(argv=None) -> int:
         encoder_depth=args.encoder_depth,
         decoder_channels=args.decoder_channels,
         decoder_attention_type=args.decoder_attention,
+        input_adapter=args.input_adapter,
         seg_loss=args.seg_loss,
         dice_weight=args.dice_weight,
         class_weights=None if class_weights is None else [float(w) for w in class_weights],
@@ -300,7 +305,7 @@ def main(argv=None) -> int:
     )
     print(
         f"model arch={args.arch} encoder={args.encoder} weights={args.encoder_weights} "
-        f"channels={args.channels} params={count_parameters(module.model):,}",
+        f"channels={args.channels} input_adapter={args.input_adapter} params={count_parameters(module.model):,}",
         flush=True,
     )
 

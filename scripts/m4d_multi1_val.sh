@@ -49,7 +49,8 @@ VENV=/cluster/projects/nn8106k/svm/venv-lite
 MODULES="NRIS/GPU Python/3.12.3-GCCcore-13.3.0 PyTorch/2.10.0"
 
 DATASET=m4d-val
-RUN_PREFIX=m4dval_unetpp_r34
+INPUT_ADAPTER=${INPUT_ADAPTER:-none} # none | spatial_linear | spatial_nonlinear
+RUN_PREFIX="m4dval_unetpp_r34_${INPUT_ADAPTER}"
 SEEDS=(42 1 2)
 
 ARCH=unetplusplus
@@ -90,7 +91,7 @@ RUN_NAME="${RUN_PREFIX}_seed${SEED}"
 RUN_DIR="${OUTPUT_ROOT}/${RUN_NAME}"
 
 echo "job=${SLURM_JOB_ID:-local} array=${SLURM_ARRAY_TASK_ID:-0} seed=${SEED} run=${RUN_NAME}"
-echo "dataset=${DATASET} data_root=${DATA_ROOT} epochs=${EPOCHS} patience=${PATIENCE} batch=${BATCH_SIZE} lr=${LR} scheduler=plateau"
+echo "dataset=${DATASET} data_root=${DATA_ROOT} epochs=${EPOCHS} patience=${PATIENCE} batch=${BATCH_SIZE} lr=${LR} scheduler=plateau input_adapter=${INPUT_ADAPTER}"
 echo "host=$(hostname) start=$(date -Is)"
 
 python -u -m src.train \
@@ -100,6 +101,7 @@ python -u -m src.train \
     --run-name "${RUN_NAME}" \
     --arch "${ARCH}" \
     --encoder "${ENCODER}" \
+    --input-adapter "${INPUT_ADAPTER}" \
     --channels "${CHANNELS}" \
     --epochs "${EPOCHS}" \
     --patience "${PATIENCE}" \

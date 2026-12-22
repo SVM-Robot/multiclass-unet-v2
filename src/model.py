@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+import torch
+from torch import nn
 import segmentation_models_pytorch as smp
 
 from src.config import NUM_CLASSES
@@ -31,6 +33,26 @@ DEFAULT_DECODER_CHANNELS: Sequence[int] = (256, 128, 64, 32, 16)
 ATTENTION_ARCHITECTURES = ("unetplusplus", "manet")
 
 
+class SarInputAdapter(nn.Module):
+    """Map one SAR band to three stem channels with matched spatial capacity."""
+
+    def __init__(self, nonlinear: bool):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 8, kernel_size=3, padding=1, bias=True)
+        self.activation = nn.GELU() if nonlinear else nn.Identity()
+        self.conv2 = nn.Conv2d(8, 3, kernel_size=1, bias=True)
+        # Learn a correction around exact VV replication. Zeroing the last
+        # layer makes both variants start as identity replication while still
+        # allowing its weights to receive gradients on the first update.
+        nn.init.zeros_(self.conv1.bias)
+        nn.init.zeros_(self.conv2.weight)
+        nn.init.zeros_(self.conv2.bias)
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        correction = self.conv2(self.activation(self.conv1(image)))
+        return image.expand(-1, 3, -1, -1) + correction
+
+
 def build_model(
     arch: str = "unetplusplus",
     encoder_name: str = "resnet34",
@@ -40,6 +62,7 @@ def build_model(
     encoder_depth: int = 5,
     decoder_channels: Optional[Sequence[int]] = None,
     decoder_attention_type: Optional[str] = None,
+    input_adapter: str = "none",
 ):
     """Build an SMP segmentation model.
 
@@ -67,10 +90,15 @@ def build_model(
     if isinstance(encoder_weights, str) and encoder_weights.lower() in ("", "none", "null"):
         encoder_weights = None
 
+    if input_adapter not in ("none", "spatial_linear", "spatial_nonlinear"):
+        raise ValueError("input_adapter must be none, spatial_linear, or spatial_nonlinear")
+    if input_adapter != "none" and int(in_channels) != 1:
+        raise ValueError("spatial input adapters currently require one input channel")
+
     kwargs = dict(
         encoder_name=encoder_name,
         encoder_weights=encoder_weights,
-        in_channels=int(in_channels),
+        in_channels=3 if input_adapter != "none" else int(in_channels),
         classes=int(classes),
         encoder_depth=int(encoder_depth),
         decoder_channels=decoder_channels,
@@ -81,7 +109,12 @@ def build_model(
         kwargs["decoder_attention_type"] = decoder_attention_type
 
     try:
-        return ARCHITECTURES[arch](**kwargs)
+        model = ARCHITECTURES[arch](**kwargs)
+        if input_adapter != "none":
+            model = nn.Sequential(
+                SarInputAdapter(nonlinear=input_adapter == "spatial_nonlinear"), model
+            )
+        return model
     except Exception as error:  # noqa: BLE001 - re-raised with an actionable message
         if encoder_weights is not None:
             raise RuntimeError(

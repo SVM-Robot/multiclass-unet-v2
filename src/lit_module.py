@@ -56,6 +56,7 @@ class SegLitModule(LightningModule):
         encoder_depth: int = 5,
         decoder_channels: Optional[Sequence[int]] = None,
         decoder_attention_type: Optional[str] = None,
+        input_adapter: str = "none",
         seg_loss: str = "ce",
         dice_weight: float = 1.0,
         class_weights: Optional[Sequence[float]] = None,
@@ -80,6 +81,7 @@ class SegLitModule(LightningModule):
             encoder_depth=encoder_depth,
             decoder_channels=decoder_channels,
             decoder_attention_type=decoder_attention_type,
+            input_adapter=input_adapter,
         )
         self.criterion = ComboLoss(
             seg_loss=seg_loss,
